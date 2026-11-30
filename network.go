@@ -275,7 +275,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 		}
 		return nil, err
 	}
-	return fields{"dispatcherThreadId": thread, "listen": n.lan.address, "workspace": dir, "expires": expires, "code": encodeCode(link{"https://" + n.lan.address, n.lan.pin, token})}, nil
+	return fields{"dispatcherThreadId": thread, "listen": n.lan.address, "workspace": dir, "expires": expires, "code": encodeCode(link{"https://" + n.lan.address, n.lan.pin, token}), "notification": "配对码已签发。将它交给用户并结束当前回复，后续委托会自动唤醒主调度。"}, nil
 }
 func (n *node) pair(ctx context.Context, code string) (any, error) {
 	n.pairMu.Lock()

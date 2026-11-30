@@ -286,23 +286,31 @@ func (n *node) interruptedWork(p delivery, status string) error {
 		return nil
 	})
 }
+
+// Track each task's first outstanding delivery until the receiving turn settles.
+// A different task in the same chat can already enter the native queue.
+func (d *db) deliveryHeads() []delivery {
+	type destination struct{ thread, task string }
+	seen := make(map[destination]bool)
+	var heads []delivery
+	for _, p := range d.Pending {
+		if p.Thread == "" || p.Event.To != "origin" && !d.Host.Enabled || !p.Admitted && d.paused(p) {
+			continue
+		}
+		key := destination{p.Thread, p.Event.Task}
+		if !seen[key] {
+			seen[key] = true
+			heads = append(heads, p)
+		}
+	}
+	return heads
+}
+
 func (n *node) deliveries(ctx context.Context) {
 	retries := map[string]retry{}
 	for ctx.Err() == nil {
 		d, ch := n.view()
-		heads := map[string]delivery{}
-		for _, p := range d.Pending {
-			if p.Thread == "" || p.Event.To != "origin" && !d.Host.Enabled {
-				continue
-			}
-			if !p.Admitted && d.paused(p) {
-				continue
-			}
-			if _, ok := heads[p.Thread]; !ok {
-				heads[p.Thread] = p
-			}
-		}
-		for _, p := range heads {
+		for _, p := range d.deliveryHeads() {
 			if time.Now().Before(retries[p.Event.ID].next) {
 				continue
 			}

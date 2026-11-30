@@ -209,6 +209,25 @@ func TestDesktopStopNeedsAnOwningTurnMarker(t *testing.T) {
 	}
 }
 
+func TestSharedChatAdmitsDifferentTasksInArrivalOrder(t *testing.T) {
+	hub, a, b := uuid(), uuid(), uuid()
+	makeDelivery := func(task string) delivery {
+		return delivery{Thread: hub, Event: envelope{ID: uuid(), Task: task, To: "dispatcher"}}
+	}
+	first, next, other := makeDelivery(a), makeDelivery(a), makeDelivery(b)
+	first.Admitted = true
+	d := db{Host: hostConfig{Enabled: true}, Pending: []delivery{first, next, other}}
+	heads := d.deliveryHeads()
+	if len(heads) != 2 || heads[0].Event.ID != first.Event.ID || heads[1].Event.ID != other.Event.ID {
+		t.Fatal("an outstanding delivery should hold only its own task")
+	}
+	d.Pending = d.Pending[1:]
+	heads = d.deliveryHeads()
+	if len(heads) != 2 || heads[0].Event.ID != next.Event.ID || heads[1].Event.ID != other.Event.ID {
+		t.Fatal("the next delivery should retain its admission order")
+	}
+}
+
 func TestManualStopPausesOnlyThisTaskAtThisDestination(t *testing.T) {
 	n := testNode(t)
 	hub, a, b := uuid(), uuid(), uuid()

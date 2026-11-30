@@ -57,7 +57,9 @@ func signature(v any) string  { b, _ := json.Marshal(v); return digest(string(b)
 var errAccess = errors.New("当前聊天无权访问此任务")
 var errRequest = errors.New("同一个 requestId 已用于不同内容")
 
-const returnNotice = "本任务的通知自动送回当前聊天。委托已受理，可以结束本轮等候回报。"
+const returnNotice = "本次委托操作已保存。进展和结果由插件推回当前聊天，Codex 会在本轮结束后处理排队的回报。现在向用户确认提交并结束本轮。"
+
+const workNotice = "工作会话已绑定，将独立执行。结束本次派工回复，主调度即可处理队列中的其他委托与工作回报。"
 
 var states = []string{"accepted", "running", "needs_input", "done", "failed", "paused"}
 
@@ -380,7 +382,7 @@ func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, e
 		return nil, errAccess
 	}
 	if t.Task.Worker != "" {
-		return fields{"taskId": a.Task, "workerThreadId": t.Task.Worker}, nil
+		return fields{"taskId": a.Task, "workerThreadId": t.Task.Worker, "notification": workNotice}, nil
 	}
 	if a.Source != "" {
 		if !validID(a.Source) || a.Source == dispatcher {
@@ -424,5 +426,5 @@ func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, e
 	if err != nil {
 		return nil, err
 	}
-	return fields{"taskId": a.Task, "workerThreadId": worker}, nil
+	return fields{"taskId": a.Task, "workerThreadId": worker, "notification": workNotice}, nil
 }
