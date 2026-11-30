@@ -174,6 +174,10 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 	if d.Tasks[id].WorkerPaused || d.Pending[len(d.Pending)-1].Thread != worker {
 		t.Fatal("new instruction was not routed to the existing worker")
 	}
+	resumed := d.Pending[len(d.Pending)-2]
+	if resumed.Event.Task != id || resumed.Event.To != "origin" || resumed.Event.Mode != "status_only" || resumed.Event.State != "running" || resumed.Event.Sequence != d.Tasks[id].Task.Sequence {
+		t.Fatal("the delegating chat did not receive a silent resume update")
+	}
 	_, err = h.send(d.Host.Dispatcher, args{Task: id, State: "done", Key: "verified", Text: "updated result", OriginRevision: 2})
 	must(t, err)
 }

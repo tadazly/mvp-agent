@@ -116,7 +116,7 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 				t.Task.addOriginUpdate(a.Text, "queued")
 			}
 			if t.Task.State == "paused" {
-				t.Task.State = "running"
+				s.reportWorkerState(&t, "running", "工作会话已收到新的工作指示。", time.Now().UTC())
 			}
 			s.Tasks[a.Task] = t
 			s.emit(t, from, to, a.Text, t.Task.State)
@@ -213,9 +213,7 @@ func (d *db) pauseWorker(t assignment) {
 	note := "当前工作回合已中断，等待新的工作指示。"
 	t.Task.WorkerReport = &report{Text: note, Updated: now}
 	if t.Task.State != "done" && t.Task.State != "failed" {
-		t.Task.State, t.Task.Last, t.Task.Updated = "paused", note, now
-		t.Task.Sequence++
-		d.emitMode(t, "dispatcher", "origin", note, "paused", "status_only")
+		d.reportWorkerState(&t, "paused", note, now)
 	}
 	d.Tasks[t.Task.ID] = t
 }

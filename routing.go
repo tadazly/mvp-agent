@@ -90,6 +90,13 @@ func newTask(id, origin, goal, state string) task {
 	return task{ID: id, Origin: origin, Goal: goal, State: state, Last: goal, Updated: time.Now().UTC()}
 }
 
+// Persist a worker lifecycle transition on both devices without waking the origin chat.
+func (d *db) reportWorkerState(t *assignment, state, text string, now time.Time) {
+	t.Task.State, t.Task.Last, t.Task.Updated = state, text, now
+	t.Task.Sequence++
+	d.emitMode(*t, "dispatcher", "origin", text, state, "status_only")
+}
+
 func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, error) {
 	if !validID(thread) {
 		return nil, errors.New("需要调用方的真实 Codex threadId")
@@ -240,7 +247,7 @@ func (n *node) send(thread string, a args) (any, error) {
 				if to == "worker" {
 					parent.WorkerPaused = false
 					if parent.Task.State == "paused" {
-						parent.Task.State = "running"
+						d.reportWorkerState(&parent, "running", "工作会话已收到新的工作指示。", now)
 					}
 				}
 				d.Tasks[a.Task] = parent
@@ -417,8 +424,7 @@ func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, e
 			return errAccess
 		}
 		t.Task.Worker = worker
-		t.Task.State = "running"
-		t.Task.Updated = time.Now().UTC()
+		d.reportWorkerState(&t, "running", "任务已派给独立工作会话。", time.Now().UTC())
 		d.Tasks[a.Task] = t
 		d.emit(t, "dispatcher", "worker", text, t.Task.State)
 		return nil
