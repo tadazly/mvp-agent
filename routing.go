@@ -1,0 +1,428 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type args struct {
+	Listen         string `json:"listen,omitempty"`
+	Workspace      string `json:"workspace,omitempty"`
+	Stop           bool   `json:"stop,omitempty"`
+	Code           string `json:"code,omitempty"`
+	Task           string `json:"taskId,omitempty"`
+	Text           string `json:"text,omitempty"`
+	Key            string `json:"requestId,omitempty"`
+	To             string `json:"to,omitempty"`
+	State          string `json:"state,omitempty"`
+	Source         string `json:"sourceThreadId,omitempty"`
+	Query          string `json:"query,omitempty"`
+	Cursor         string `json:"cursor,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	Turn           string `json:"expectedTurnId,omitempty"`
+	Resume         bool   `json:"resume,omitempty"`
+	OriginRevision int    `json:"originRevision,omitempty"`
+}
+
+type node struct {
+	*store
+	dir       string
+	runtime   codexClient
+	workMu    sync.Mutex
+	hostMu    sync.Mutex
+	pairMu    sync.Mutex
+	controlMu sync.Mutex
+	rollouts  map[string]rolloutCursor // Owned by the local delivery loop.
+	lan       *lanServer
+}
+
+func validID(id string) bool {
+	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' {
+		return false
+	}
+	raw, err := hex.DecodeString(strings.ReplaceAll(id, "-", ""))
+	return err == nil && len(raw) == 16
+}
+func validText(s string) bool { return strings.TrimSpace(s) != "" && len(s) <= 32*1024 }
+func signature(v any) string  { b, _ := json.Marshal(v); return digest(string(b)) }
+
+var errAccess = errors.New("当前聊天无权访问此任务")
+var errRequest = errors.New("同一个 requestId 已用于不同内容")
+
+const returnNotice = "本任务的通知自动送回当前聊天。委托已受理，可以结束本轮等候回报。"
+
+var states = []string{"accepted", "running", "needs_input", "done", "failed", "paused"}
+
+func (d *db) emit(t assignment, from, to, text, state string) {
+	d.emitMode(t, from, to, text, state, "")
+}
+
+func (d *db) emitMode(t assignment, from, to, text, state, mode string) {
+	e := envelope{ID: uuid(), Task: t.Task.ID, From: from, To: to, Text: text, State: state, Mode: mode, SentAt: time.Now().UTC()}
+	dest := delivery{Event: e}
+	switch to {
+	case "dispatcher":
+		dest.Thread = d.Host.Dispatcher
+	case "worker":
+		dest.Thread = t.Task.Worker
+	case "origin":
+		dest.Peer = t.Peer
+		e.Sequence = t.Task.Sequence
+		dest.Event = e
+		// Only the latest silent snapshot needs to cross an offline link.
+		d.Pending = slices.DeleteFunc(d.Pending, func(p delivery) bool {
+			return p.Peer == t.Peer && p.Event.Task == e.Task && p.Event.To == to && p.Event.Mode == "status_only"
+		})
+	}
+	d.Pending = append(d.Pending, dest)
+}
+func newTask(id, origin, goal, state string) task {
+	return task{ID: id, Origin: origin, Goal: goal, State: state, Last: goal, Updated: time.Now().UTC()}
+}
+
+func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, error) {
+	if !validID(thread) {
+		return nil, errors.New("需要调用方的真实 Codex threadId")
+	}
+	d, _ := n.view()
+	switch op {
+	case "host":
+		return n.host(ctx, thread, a)
+	case "pair":
+		return n.pair(ctx, a.Code)
+	case "send":
+		if a.Mode == "steer" || a.Mode == "interrupt" || a.To == "worker" {
+			return n.control(ctx, thread, a)
+		}
+		return n.send(thread, a)
+	case "status":
+		if a.Resume {
+			if err := n.resumeNotifications(thread, a.Task); err != nil {
+				return nil, err
+			}
+			d, _ = n.view()
+		}
+		matches := map[string]task{}
+		for id, t := range d.Local {
+			if t.Origin == thread {
+				matches[id] = t
+			}
+		}
+		for id, t := range d.Tasks {
+			if thread == d.Host.Dispatcher || thread == t.Task.Worker {
+				matches[id] = t.Task
+			}
+		}
+		if a.Task != "" {
+			t, ok := matches[a.Task]
+			if !ok {
+				return nil, errAccess
+			}
+			return t, nil
+		}
+		out := make([]task, 0, len(matches))
+		for _, t := range matches {
+			out = append(out, t)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
+		return out, nil
+	case "history", "work":
+		if !d.Host.Enabled || thread != d.Host.Dispatcher {
+			return nil, errors.New("需要已启用的主调度会话")
+		}
+		dir, err := allowedDir(d.Host.Workspace, a.Workspace)
+		if err != nil {
+			return nil, err
+		}
+		if op == "history" {
+			return n.runtime.history(ctx, dir, a.Query, a.Cursor)
+		}
+		return n.work(ctx, thread, dir, a)
+	}
+	return nil, fmt.Errorf("未知操作 %q", op)
+}
+
+func (n *node) send(thread string, a args) (any, error) {
+	if a.State == "done" || a.State == "failed" {
+		n.controlMu.Lock()
+		defer n.controlMu.Unlock()
+	}
+	if a.Mode != "" && a.Mode != "queue" && a.Mode != "status_only" || a.Turn != "" {
+		return nil, errors.New("此投递方式或 expectedTurnId 不适用于排队和状态更新")
+	}
+	if !validText(a.Text) || len(a.Key) == 0 || len(a.Key) > 160 {
+		return nil, errors.New("send 需要 text（最多 32 KiB）和稳定的 requestId（最多 160 字节）")
+	}
+	if a.Task != "" && !validID(a.Task) {
+		return nil, errors.New("无效的 taskId")
+	}
+	var result string
+	err := n.update(func(d *db) error {
+		key := digest(thread + "\x00" + a.Task + "\x00" + a.Key)
+		fp := signature(a)
+		// Earlier snapshots scoped keys to the entire caller conversation.
+		if old, ok := d.Receipts[digest(thread+"\x00"+a.Key)]; ok && (old.Fingerprint == fp || a.Task == "") {
+			if old.Fingerprint != fp {
+				return errRequest
+			}
+			result = old.Task
+			return nil
+		}
+		if old, ok := d.Receipts[key]; ok {
+			if old.Fingerprint != fp {
+				return errRequest
+			}
+			result = old.Task
+			return nil
+		}
+		if a.Task != "" {
+			if parent, ok := d.Tasks[a.Task]; ok && (thread == d.Host.Dispatcher || thread == parent.Task.Worker) {
+				if !d.Host.Enabled {
+					return errors.New("主调度已停止共享")
+				}
+				from, to := "dispatcher", a.To
+				if thread == parent.Task.Worker {
+					from = "worker"
+					if to == "" {
+						to = "dispatcher"
+					}
+					if to != "dispatcher" {
+						return errAccess
+					}
+				}
+				if from == "dispatcher" && to == "" {
+					to = "origin"
+				}
+				if from == "dispatcher" && to != "worker" && to != "origin" {
+					return errAccess
+				}
+				if to == "worker" && parent.Task.Worker == "" {
+					return errors.New("此任务还没有工作会话")
+				}
+				if a.State != "" && (to != "origin" || !slices.Contains(states, a.State)) {
+					return errors.New("任务状态由调度回报给委托方时设置")
+				}
+				if a.Mode == "status_only" && to == "worker" {
+					return errors.New("工作指示需要选择 queue 或 steer")
+				}
+				now := time.Now().UTC()
+				if from == "worker" {
+					parent.Task.WorkerReport = &report{Text: a.Text, Updated: now}
+					parent.Task.Updated = now
+				}
+				if to == "origin" {
+					if a.State == "done" || a.State == "failed" {
+						if count := len(parent.Task.OriginUpdates); count != a.OriginRevision {
+							if count == 0 {
+								return errors.New("此任务没有后续委托要求，originRevision 应为 0")
+							}
+							last := parent.Task.OriginUpdates[count-1]
+							return fmt.Errorf("请按委托方最新要求验收后再回传，附 originRevision=%d。最新要求为 %q；status.originUpdates 可查全部补充", last.Revision, last.Text)
+						}
+					}
+					if a.State != "" {
+						parent.Task.State = a.State
+					}
+					parent.Task.Last = a.Text
+					parent.Task.Updated = now
+					parent.Task.Sequence++
+				}
+				if to == "worker" {
+					parent.WorkerPaused = false
+					if parent.Task.State == "paused" {
+						parent.Task.State = "running"
+					}
+				}
+				d.Tasks[a.Task] = parent
+				if from != "worker" || a.Mode != "status_only" {
+					d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode)
+				}
+				result = a.Task
+				d.Receipts[key] = receipt{result, fp}
+				return nil
+			}
+		}
+		if d.Link == nil {
+			return errors.New("此电脑尚未配对主机")
+		}
+		if a.To != "" && a.To != "dispatcher" || a.State != "" || a.Mode == "status_only" {
+			return errAccess
+		}
+		result = a.Task
+		if result == "" {
+			result = uuid()
+			d.Local[result] = newTask(result, thread, a.Text, "queued")
+		} else {
+			t, ok := d.Local[result]
+			if !ok || t.Origin != thread {
+				return errAccess
+			}
+			t.NotificationsPaused = false
+			d.Local[result] = t
+		}
+		d.Outbox = append(d.Outbox, submission{ID: uuid(), Task: result, Origin: thread, Text: a.Text, New: a.Task == ""})
+		d.Receipts[key] = receipt{result, fp}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	mode, status := "queue", "queued"
+	if a.Mode == "status_only" {
+		mode, status = a.Mode, "recorded"
+	}
+	response := controlResult{Task: result, Mode: mode, Status: status}
+	d, _ := n.view()
+	if t, ok := d.Local[result]; ok && t.Origin == thread {
+		response.Notification = returnNotice
+	}
+	return response, nil
+}
+
+// Only the issuer of the paired credential can address its own recorded origin.
+func (n *node) accept(peer string, m submission) error {
+	if !validID(m.ID) || !validID(m.Task) || !validID(m.Origin) || !validText(m.Text) {
+		return errors.New("无效的委托消息")
+	}
+	return n.update(func(d *db) error {
+		if !d.Host.Enabled || !d.Peers[peer] {
+			return errAccess
+		}
+		key := digest(peer + "\x00" + m.ID)
+		fp := signature(m)
+		if old, ok := d.Receipts[key]; ok {
+			if old.Fingerprint != fp {
+				return errRequest
+			}
+			return nil
+		}
+		t, ok := d.Tasks[m.Task]
+		if m.New {
+			if ok {
+				return errors.New("taskId 已存在")
+			}
+			t = assignment{Task: newTask(m.Task, m.Origin, m.Text, "accepted"), Peer: peer}
+			d.Tasks[m.Task] = t
+		} else if !ok || t.Peer != peer || t.Task.Origin != m.Origin {
+			return errAccess
+		} else {
+			t.Task.addOriginUpdate(m.Text, "queued")
+			d.Tasks[m.Task] = t
+		}
+		d.emit(t, "origin", "dispatcher", m.Text, t.Task.State)
+		d.Receipts[key] = receipt{m.Task, fp}
+		return nil
+	})
+}
+
+// The peer never supplies a local destination thread. Resolve it from the
+// binding committed before the originating computer first sent the task.
+func (n *node) receive(l link, e envelope) error {
+	if !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !slices.Contains(states, e.State) || e.Mode != "" && e.Mode != "queue" && e.Mode != "status_only" {
+		return errors.New("无效的回报")
+	}
+	return n.update(func(d *db) error {
+		if d.Link == nil || *d.Link != l {
+			return errAccess
+		}
+		if d.Received[e.ID] {
+			return nil
+		}
+		t, ok := d.Local[e.Task]
+		if !ok {
+			return errAccess
+		}
+		if e.Sequence >= t.Sequence {
+			t.State = e.State
+			t.Last = e.Text
+			t.Updated = time.Now().UTC()
+			t.Sequence = e.Sequence
+			d.Local[t.ID] = t
+		}
+		d.Received[e.ID] = true
+		if e.Mode != "status_only" {
+			d.Pending = append(d.Pending, delivery{Event: e, Thread: t.Origin})
+		}
+		return nil
+	})
+}
+
+func (n *node) resumeNotifications(thread, id string) error {
+	return n.update(func(d *db) error {
+		if t, ok := d.Local[id]; ok && t.Origin == thread {
+			t.NotificationsPaused = false
+			d.Local[id] = t
+			return nil
+		}
+		if a, ok := d.Tasks[id]; ok && thread == d.Host.Dispatcher {
+			a.Task.NotificationsPaused = false
+			d.Tasks[id] = a
+			return nil
+		}
+		return errAccess
+	})
+}
+
+func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, error) {
+	n.workMu.Lock()
+	defer n.workMu.Unlock()
+	d, _ := n.view()
+	t, ok := d.Tasks[a.Task]
+	if !ok || !d.Host.Enabled || d.Host.Dispatcher != dispatcher {
+		return nil, errAccess
+	}
+	if t.Task.Worker != "" {
+		return fields{"taskId": a.Task, "workerThreadId": t.Task.Worker}, nil
+	}
+	if a.Source != "" {
+		if !validID(a.Source) || a.Source == dispatcher {
+			return nil, errors.New("请选择独立的项目历史会话")
+		}
+		src, err := n.runtime.info(ctx, a.Source)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = allowedDir(d.Host.Workspace, src.Cwd); err != nil {
+			return nil, err
+		}
+		if a.Workspace == "" {
+			dir = src.Cwd
+		}
+	}
+	text := a.Text
+	if text == "" {
+		text = t.Task.Goal
+	}
+	if !validText(text) {
+		return nil, errors.New("无效的工作说明")
+	}
+	worker, err := n.runtime.newWorker(ctx, dir, a.Source, a.Task)
+	if err != nil {
+		return nil, err
+	}
+	// No input reaches the new conversation before its binding is durable.
+	err = n.update(func(d *db) error {
+		t := d.Tasks[a.Task]
+		if !d.Host.Enabled || d.Host.Dispatcher != dispatcher || t.Task.Worker != "" {
+			return errAccess
+		}
+		t.Task.Worker = worker
+		t.Task.State = "running"
+		t.Task.Updated = time.Now().UTC()
+		d.Tasks[a.Task] = t
+		d.emit(t, "dispatcher", "worker", text, t.Task.State)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fields{"taskId": a.Task, "workerThreadId": worker}, nil
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mvp-agent",
+  "displayName": "MVP Agent",
+  "version": "0.3.0",
+  "description": "在局域网内把任务交给另一台电脑的 Codex，并将进展和结果送回发起聊天。",
+  "suggestedPrompts": [
+    "把当前聊天设为主调度。",
+    "把这项工作交给已配对的主机，完成后在这里告诉我。"
+  ],
+  "author": {
+    "name": "tadazly"
+  },
+  "homepage": "https://github.com/tadazly/mvp-agent",
+  "repository": "https://github.com/tadazly/mvp-agent.git",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "mcp",
+    "delegation",
+    "lan"
+  ]
+}

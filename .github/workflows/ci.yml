@@ -1,0 +1,36 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Build and verify native plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          program=plugins/mvp-agent/bin/mvp-agent
+          if [[ "$RUNNER_OS" == Windows ]]; then program+=.exe; fi
+          mkdir -p plugins/mvp-agent/bin
+          go build -trimpath -ldflags="-s -w" -o "$program" .
+          python scripts/smoke.py "$program"
+          python scripts/plugin_kit.py check

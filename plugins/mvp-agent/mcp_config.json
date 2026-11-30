@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "mvp-agent": {
+      "command": "./bin/mvp-agent",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

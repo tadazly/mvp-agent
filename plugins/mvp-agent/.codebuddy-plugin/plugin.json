@@ -1,0 +1,26 @@
+{
+  "name": "mvp-agent",
+  "version": "0.3.0",
+  "description": "在局域网内把任务交给另一台电脑的 Codex，并将进展和结果送回发起聊天。",
+  "author": {
+    "name": "tadazly"
+  },
+  "homepage": "https://github.com/tadazly/mvp-agent",
+  "repository": "https://github.com/tadazly/mvp-agent.git",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "mcp",
+    "delegation",
+    "lan"
+  ],
+  "skills": "./skills",
+  "mcpServers": {
+    "mvp-agent": {
+      "command": "${CODEBUDDY_PLUGIN_ROOT}/bin/mvp-agent",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

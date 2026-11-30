@@ -1,0 +1,562 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type endpoint struct {
+	URL, Token string
+	PID        int
+}
+type command struct {
+	Operation string
+	Thread    string
+	Args      args
+}
+
+func waitChange(ctx context.Context, ch <-chan struct{}, t time.Duration) {
+	timer := time.NewTimer(t)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-ch:
+	case <-timer.C:
+	}
+}
+
+type retry struct {
+	next     time.Time
+	failures int
+}
+
+func (r retry) after(id string, err error, delay time.Duration) retry {
+	if err != nil {
+		r.failures++
+		delay = time.Second << min(r.failures-1, 5)
+		if r.failures == 1 || r.failures%8 == 0 {
+			log.Printf("%s: %v", id, err)
+		}
+	} else {
+		r.failures = 0
+	}
+	r.next = time.Now().Add(delay)
+	return r
+}
+func (n *node) outgoing(ctx context.Context) {
+	retries := map[string]retry{}
+	for ctx.Err() == nil {
+		d, ch := n.view()
+		if d.Link != nil {
+			visited := map[string]bool{}
+			for _, m := range d.Outbox {
+				if visited[m.Task] {
+					continue
+				}
+				visited[m.Task] = true
+				if time.Now().Before(retries[m.ID].next) {
+					continue
+				}
+				c, cancel := context.WithTimeout(ctx, 12*time.Second)
+				err := post(c, pinned(*d.Link), d.Link.URL, "/v1/send", d.Link.Token, m, nil)
+				cancel()
+				if err == nil {
+					err = n.update(func(db *db) error {
+						for i, x := range db.Outbox {
+							if x.ID == m.ID {
+								db.Outbox = append(db.Outbox[:i], db.Outbox[i+1:]...)
+								break
+							}
+						}
+						t := db.Local[m.Task]
+						if m.New && t.State == "queued" {
+							t.State = "accepted"
+							t.Updated = time.Now().UTC()
+							db.Local[m.Task] = t
+						}
+						return nil
+					})
+				}
+				if err == nil {
+					delete(retries, m.ID)
+				} else {
+					retries[m.ID] = retries[m.ID].after(m.ID, err, time.Second)
+				}
+			}
+		}
+		waitChange(ctx, ch, time.Second)
+	}
+}
+func (n *node) events(ctx context.Context) {
+	for ctx.Err() == nil {
+		d, ch := n.view()
+		if d.Link == nil {
+			waitChange(ctx, ch, 15*time.Second)
+			continue
+		}
+		c, cancel := context.WithTimeout(ctx, 100*time.Second)
+		_ = n.subscribe(c, *d.Link)
+		cancel()
+		waitChange(ctx, nil, time.Second)
+	}
+}
+
+// A laptop's saved LAN interface may come up after the local service.
+func (n *node) restoreListener(ctx context.Context) {
+	for ctx.Err() == nil {
+		n.hostMu.Lock()
+		d, _ := n.view()
+		if n.lan == nil && d.Host.Enabled {
+			if lan, err := n.startLAN(d.Host.Listen); err == nil {
+				n.lan = lan
+			}
+		}
+		n.hostMu.Unlock()
+		waitChange(ctx, nil, 5*time.Second)
+	}
+}
+func (n *node) markEvent(id string, admitted bool) error {
+	return n.update(func(d *db) error {
+		for i, p := range d.Pending {
+			if p.Event.ID == id {
+				d.Pending[i].Attempted = true
+				d.Pending[i].Admitted = admitted
+				break
+			}
+		}
+		return nil
+	})
+}
+
+func (d *db) paused(p delivery) bool {
+	switch p.Event.To {
+	case "origin":
+		return d.Local[p.Event.Task].NotificationsPaused
+	case "dispatcher":
+		return p.Event.From != "origin" && d.Tasks[p.Event.Task].Task.NotificationsPaused
+	case "worker":
+		return d.Tasks[p.Event.Task].WorkerPaused
+	}
+	return false
+}
+func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
+	if p.Attempted {
+		var resumed bool
+		d, _ := n.view()
+		if p.Event.To == "worker" && !d.Tasks[p.Event.Task].WorkerPaused {
+			var err error
+			if resumed, err = n.runtime.wakeWorker(ctx, p.Thread); err != nil {
+				return false, err
+			}
+		}
+		exists, err := n.runtime.queued(ctx, p.Thread, p.Event.ID)
+		if err != nil {
+			return false, err
+		}
+		if exists {
+			if !p.Admitted {
+				return false, n.markEvent(p.Event.ID, true)
+			}
+			return false, nil
+		}
+		turn, err := n.runtime.eventTurn(ctx, p.Thread, p.Event.ID)
+		if err != nil {
+			return false, err
+		}
+		status := turn.Status
+		// A read from a different App Server can synthesize "interrupted"
+		// for a desktop turn that is still running on its owner.
+		if p.Event.To != "worker" && status == "interrupted" {
+			status, err = n.confirmDesktopTurn(ctx, p.Thread, turn.ID)
+			if err != nil {
+				return false, err
+			}
+		}
+		if status != "" {
+			if status != "inProgress" {
+				delete(n.rollouts, p.Thread)
+			}
+			if p.Event.To != "worker" && status == "inProgress" {
+				return false, nil
+			}
+			if p.Event.To != "worker" && status == "interrupted" {
+				return true, n.pauseNotifications(p)
+			}
+			if p.Event.To == "worker" && status != "completed" {
+				if status == "inProgress" {
+					if !resumed {
+						return false, nil
+					}
+					t, err := n.runtime.info(ctx, p.Thread)
+					if err != nil || t.Status.Type != "idle" {
+						return false, err
+					}
+				}
+				return true, n.interruptedWork(p, status)
+			}
+			return true, n.removeDelivery(p.Event.ID, "")
+		}
+		// Codex may have taken the queue item but not yet persisted its turn.
+		if p.Admitted {
+			return false, nil
+		}
+	}
+	var send bool
+	if err := n.update(func(d *db) error {
+		for i, current := range d.Pending {
+			if current.Event.ID == p.Event.ID && !d.paused(current) && !current.Admitted {
+				d.Pending[i].Attempted = true
+				send = true
+				break
+			}
+		}
+		return nil
+	}); err != nil || !send {
+		return false, err
+	}
+	if p.Event.To == "dispatcher" {
+		d, _ := n.view()
+		updates := d.Tasks[p.Event.Task].Task.OriginUpdates
+		if len(updates) > 0 {
+			p.Event.LatestOriginUpdate = &updates[len(updates)-1]
+		}
+	}
+	if err := n.runtime.enqueue(ctx, p); err != nil {
+		return false, err
+	}
+	return false, n.markEvent(p.Event.ID, true)
+}
+
+func (n *node) pauseNotifications(p delivery) error {
+	return n.update(func(d *db) error {
+		for i, v := range d.Pending {
+			if v.Event.ID != p.Event.ID {
+				continue
+			}
+			d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
+			if p.Event.To == "origin" {
+				t := d.Local[p.Event.Task]
+				t.NotificationsPaused = true
+				d.Local[t.ID] = t
+			} else {
+				t := d.Tasks[p.Event.Task]
+				t.Task.NotificationsPaused = true
+				d.Tasks[t.Task.ID] = t
+			}
+			break
+		}
+		return nil
+	})
+}
+
+func (n *node) interruptedWork(p delivery, status string) error {
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
+	return n.update(func(d *db) error {
+		for i, queued := range d.Pending {
+			if queued.Event.ID != p.Event.ID {
+				continue
+			}
+			d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
+			t := d.Tasks[p.Event.Task]
+			if t.WorkerPaused {
+				break
+			}
+			if status == "interrupted" {
+				d.pauseWorker(t)
+				t = d.Tasks[p.Event.Task]
+			}
+			note := "工作回合已结束（" + status + "）。请在收到新的工作要求时再继续。"
+			d.emit(t, "service", "dispatcher", note, t.Task.State)
+			break
+		}
+		return nil
+	})
+}
+func (n *node) deliveries(ctx context.Context) {
+	retries := map[string]retry{}
+	for ctx.Err() == nil {
+		d, ch := n.view()
+		heads := map[string]delivery{}
+		for _, p := range d.Pending {
+			if p.Thread == "" || p.Event.To != "origin" && !d.Host.Enabled {
+				continue
+			}
+			if !p.Admitted && d.paused(p) {
+				continue
+			}
+			if _, ok := heads[p.Thread]; !ok {
+				heads[p.Thread] = p
+			}
+		}
+		for _, p := range heads {
+			if time.Now().Before(retries[p.Event.ID].next) {
+				continue
+			}
+			c, cancel := context.WithTimeout(ctx, 25*time.Second)
+			done, err := n.deliver(c, p)
+			cancel()
+			if done && err == nil {
+				delete(retries, p.Event.ID)
+			} else {
+				retries[p.Event.ID] = retries[p.Event.ID].after(p.Event.ID, err, 2*time.Second)
+			}
+		}
+		waitChange(ctx, ch, time.Second)
+	}
+}
+
+func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/health":
+			n.hostMu.Lock()
+			listening := n.lan != nil
+			n.hostMu.Unlock()
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening})
+		case r.Method == "POST" && r.URL.Path == "/quit":
+			response(w, fields{"stopping": true})
+			stop()
+		case r.Method == "POST" && r.URL.Path == "/call":
+			var c command
+			if !incoming(w, r, &c) {
+				return
+			}
+			call, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+			defer cancel()
+			result, err := n.invoke(call, c.Operation, c.Thread, c.Args)
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			response(w, result)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+func runNode(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	lock, err := lockNode(filepath.Join(dir, "service.lock"))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	file, err := os.OpenFile(filepath.Join(dir, "service.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	log.SetOutput(file)
+	keyPath := filepath.Join(dir, "device.key")
+	if _, err = os.Stat(keyPath); errors.Is(err, os.ErrNotExist) {
+		if err = atomicFile(keyPath, []byte(secret())); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	db, err := openStore(dir)
+	if err != nil {
+		return err
+	}
+	n := &node{store: db, dir: dir}
+	defer n.runtime.close()
+	d, _ := n.view()
+	if d.Host.Enabled {
+		n.lan, err = n.startLAN(d.Host.Listen)
+		if err != nil {
+			log.Printf("恢复主机监听失败，可再次调用 host: %v", err)
+		}
+	}
+	defer func() {
+		n.hostMu.Lock()
+		defer n.hostMu.Unlock()
+		if n.lan != nil {
+			n.lan.server.Close()
+		}
+	}()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	e := endpoint{"http://" + listener.Addr().String(), secret(), os.Getpid()}
+	ep := filepath.Join(dir, "service.json")
+	if err = saveJSON(ep, e); err != nil {
+		return err
+	}
+	defer os.Remove(ep)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	server := &http.Server{Handler: n.serveLocal(e.Token, cancel), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
+	failed := make(chan error, 1)
+	go func() { failed <- server.Serve(listener) }()
+	loops := []func(context.Context){n.outgoing, n.events, n.deliveries, n.restoreListener}
+	joined := make(chan struct{}, len(loops))
+	for _, loop := range loops {
+		go func(f func(context.Context)) { defer func() { joined <- struct{}{} }(); f(ctx) }(loop)
+	}
+	select {
+	case <-ctx.Done():
+	case err = <-failed:
+		cancel()
+	}
+	shutdown, done := context.WithTimeout(context.Background(), 5*time.Second)
+	defer done()
+	server.Shutdown(shutdown)
+	for range loops {
+		<-joined
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+var localHTTP = &http.Client{Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func stopNode(ctx context.Context, dir string) error {
+	path := filepath.Join(dir, "service.json")
+	var original endpoint
+	if err := readJSON(path, &original); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	e, err := findNode(ctx, dir)
+	if err == nil {
+		if err = post(ctx, localHTTP, e.URL, "/quit", e.Token, fields{}, nil); err != nil {
+			return err
+		}
+	}
+	for ctx.Err() == nil {
+		lock, lockErr := lockNode(filepath.Join(dir, "service.lock"))
+		if lockErr == nil {
+			var last endpoint
+			if readJSON(path, &last) == nil && last.Token == original.Token {
+				err = os.Remove(path)
+			} else {
+				err = nil
+			}
+			lock.Close()
+			return err
+		}
+		var current endpoint
+		if readJSON(path, &current) == nil && current.Token != original.Token {
+			return nil
+		}
+		waitChange(ctx, nil, 100*time.Millisecond)
+	}
+	return fmt.Errorf("等待本机服务停止: %w", ctx.Err())
+}
+
+func findNode(ctx context.Context, dir string) (endpoint, error) {
+	var e endpoint
+	if err := readJSON(filepath.Join(dir, "service.json"), &e); err != nil {
+		return e, err
+	}
+	if !strings.HasPrefix(e.URL, "http://127.0.0.1:") || !validKey(e.Token) {
+		return e, errors.New("无效的本机服务端点")
+	}
+	c, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return e, post(c, localHTTP, e.URL, "/health", e.Token, fields{}, nil)
+}
+func ensureNode(ctx context.Context, dir string) (endpoint, error) {
+	if e, err := findNode(ctx, dir); err == nil {
+		return e, nil
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		return endpoint{}, err
+	}
+	cmd := exec.Command(bin, "serve")
+	background(cmd)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "MVP_AGENT_HOME="+dir)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return endpoint{}, err
+	}
+	if err = cmd.Start(); err != nil {
+		return endpoint{}, err
+	}
+	go cmd.Wait()
+	var last error
+	for i := 0; i < 80 && ctx.Err() == nil; i++ {
+		if e, err := findNode(ctx, dir); err == nil {
+			return e, nil
+		} else {
+			last = err
+		}
+		waitChange(ctx, nil, 100*time.Millisecond)
+	}
+	return endpoint{}, fmt.Errorf("本机 mvp-agent 服务未启动: %w", last)
+}
+func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) {
+	e, err := ensureNode(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	var result any
+	err = post(ctx, localHTTP, e.URL, "/call", e.Token, command{op, thread, a}, &result)
+	return result, err
+}
+
+func serviceInfo(dir string) (any, error) {
+	d, err := openStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	s, _ := d.view()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	e, probeErr := findNode(ctx, dir)
+	var health struct {
+		Listening bool
+		Version   string
+	}
+	if probeErr == nil {
+		probeErr = post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health)
+	}
+	issues := []string{}
+	if b, err := os.ReadFile(filepath.Join(dir, "service.log")); err == nil {
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		if len(lines) > 4 {
+			lines = lines[len(lines)-4:]
+		}
+		for _, l := range lines {
+			if l != "" {
+				issues = append(issues, l)
+			}
+		}
+	}
+	var threads []string
+	for _, p := range s.Pending {
+		if p.Thread != "" {
+			threads = append(threads, p.Thread)
+		}
+	}
+	sort.Strings(threads)
+	return fields{"running": probeErr == nil, "version": health.Version, "listening": health.Listening, "sharing": s.Host.Enabled, "dispatcherThreadId": s.Host.Dispatcher, "listen": s.Host.Listen, "paired": s.Link != nil, "outgoing": len(s.Outbox), "pending": len(s.Pending), "pendingThreads": threads, "recentErrors": issues}, nil
+}

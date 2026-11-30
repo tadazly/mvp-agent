@@ -1,0 +1,117 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Manifest version without v
+        required: true
+      source_sha:
+        description: Verified commit on main
+        required: true
+
+concurrency:
+  group: plugin-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  SOURCE: ${{ inputs.source_sha }}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify immutable inputs and CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$SOURCE" =~ ^[0-9a-f]{40}$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE" == "$(git rev-parse origin/main)" && "$SOURCE" == "$(git rev-parse HEAD)" ]]
+          [[ "$VERSION" == "$(python scripts/plugin_kit.py info --field version)" ]]
+          if git rev-parse -q --verify "refs/tags/v$VERSION" || gh release view "v$VERSION" >/dev/null 2>&1; then exit 1; fi
+          [[ "$(gh run list --workflow ci.yml --commit "$SOURCE" --branch main --status success --json conclusion --jq 'length')" -gt 0 ]]
+          python scripts/plugin_kit.py check
+
+  build:
+    needs: preflight
+    strategy:
+      matrix:
+        include:
+          - {runner: windows-latest, arch: amd64, file: mvp-agent.exe, label: windows-amd64}
+          - {runner: macos-15, arch: arm64, file: mvp-agent, label: darwin-arm64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Compile and exercise the release binary
+        shell: bash
+        env:
+          FILE: ${{ matrix.file }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [[ "$(go env GOARCH)" == "$ARCH" ]]
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o "dist/$FILE" .
+          python scripts/smoke.py "dist/$FILE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: dist/${{ matrix.file }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*'
+          path: plugins/mvp-agent/bin
+          merge-multiple: true
+      - name: Publish distribution tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bin=plugins/mvp-agent/bin
+          chmod +x "$bin/mvp-agent"
+          git add -f "$bin/mvp-agent" "$bin/mvp-agent.exe"
+          git update-index --chmod=+x "$bin/mvp-agent"
+          python scripts/plugin_kit.py check --tag "v$VERSION"
+          git config user.name tadazly
+          git config user.email 8179669+tadazly@users.noreply.github.com
+          [[ "$(git config user.email)" == 8179669+tadazly@users.noreply.github.com ]]
+          git commit -m "chore(release): assemble v$VERSION distribution"
+          git tag -a "v$VERSION" -m "MVP Agent v$VERSION"
+          git push origin "refs/tags/v$VERSION"
+          python scripts/plugin_kit.py release-notes > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" --verify-tag --title "MVP Agent v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" "$bin/mvp-agent#macOS arm64" "$bin/mvp-agent.exe#Windows x64"
+      - name: Notify marketplace when a dedicated credential is configured
+        env:
+          GH_TOKEN: ${{ secrets.S_PLUGINS_DISPATCH_TOKEN }}
+        run: |
+          if [[ -n "$GH_TOKEN" ]]; then
+            python scripts/plugin_kit.py payload --ref "v$VERSION" | gh api --method POST repos/tadazly/s-plugins/dispatches --input -
+          fi
