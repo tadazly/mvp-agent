@@ -317,7 +317,9 @@ func (e envelope) message() string {
 func (c *codexClient) enqueue(ctx context.Context, d delivery) error {
 	return c.call(ctx, "thread/queue/add", fields{"threadId": d.Thread, "clientUserMessageId": d.Event.ID, "input": []fields{{"type": "text", "text": d.Event.message()}}}, nil)
 }
-func (c *codexClient) queued(ctx context.Context, id, event string) (bool, error) {
+
+// Only return an actionable native ID when our own event is first in the queue.
+func (c *codexClient) queued(ctx context.Context, id, event string) (found bool, headID string, err error) {
 	cursor := ""
 	for {
 		p := fields{"threadId": id, "limit": 100}
@@ -326,20 +328,24 @@ func (c *codexClient) queued(ctx context.Context, id, event string) (bool, error
 		}
 		var q struct {
 			Data []struct {
+				ID       string `json:"id"`
 				ClientID string `json:"clientUserMessageId"`
 			} `json:"data"`
 			Next string `json:"nextCursor"`
 		}
 		if err := c.call(ctx, "thread/queue/list", p, &q); err != nil {
-			return false, err
+			return false, "", err
 		}
-		for _, i := range q.Data {
+		for j, i := range q.Data {
 			if i.ClientID == event {
-				return true, nil
+				if cursor == "" && j == 0 {
+					return true, i.ID, nil
+				}
+				return true, "", nil
 			}
 		}
 		if q.Next == "" {
-			return false, nil
+			return false, "", nil
 		}
 		cursor = q.Next
 	}
@@ -373,8 +379,9 @@ func (i turnItem) eventID() string {
 }
 
 type codexTurn struct {
-	ID, Status string
-	Items      []turnItem
+	ID, Status  string
+	CompletedAt *int64 `json:"completedAt"`
+	Items       []turnItem
 }
 
 func (c *codexClient) turns(ctx context.Context, id, cursor string, limit int) ([]codexTurn, string, error) {

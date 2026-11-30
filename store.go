@@ -158,11 +158,12 @@ type envelope struct {
 }
 
 type delivery struct {
-	Event     envelope
-	Attempted bool
-	Admitted  bool
-	Thread    string // Set for a local Codex queue.
-	Peer      string // Set for a return to a paired computer.
+	Event        envelope
+	Attempted    bool
+	Admitted     bool
+	ResumeWorker bool   `json:",omitempty"`
+	Thread       string // Set for a local Codex queue.
+	Peer         string // Set for a return to a paired computer.
 }
 
 type submission struct {

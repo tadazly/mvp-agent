@@ -63,11 +63,11 @@ const workNotice = "工作会话已绑定，将独立执行。结束本次派工
 
 var states = []string{"accepted", "running", "needs_input", "done", "failed", "paused"}
 
-func (d *db) emit(t assignment, from, to, text, state string) {
-	d.emitMode(t, from, to, text, state, "")
+func (d *db) emit(t assignment, from, to, text, state string) *delivery {
+	return d.emitMode(t, from, to, text, state, "")
 }
 
-func (d *db) emitMode(t assignment, from, to, text, state, mode string) {
+func (d *db) emitMode(t assignment, from, to, text, state, mode string) *delivery {
 	e := envelope{ID: uuid(), Task: t.Task.ID, From: from, To: to, Text: text, State: state, Mode: mode, SentAt: time.Now().UTC()}
 	dest := delivery{Event: e}
 	switch to {
@@ -85,6 +85,7 @@ func (d *db) emitMode(t assignment, from, to, text, state, mode string) {
 		})
 	}
 	d.Pending = append(d.Pending, dest)
+	return &d.Pending[len(d.Pending)-1]
 }
 func newTask(id, origin, goal, state string) task {
 	return task{ID: id, Origin: origin, Goal: goal, State: state, Last: goal, Updated: time.Now().UTC()}
@@ -244,6 +245,7 @@ func (n *node) send(thread string, a args) (any, error) {
 					parent.Task.Updated = now
 					parent.Task.Sequence++
 				}
+				resumeWorker := to == "worker" && parent.WorkerPaused
 				if to == "worker" {
 					parent.WorkerPaused = false
 					if parent.Task.State == "paused" {
@@ -252,7 +254,7 @@ func (n *node) send(thread string, a args) (any, error) {
 				}
 				d.Tasks[a.Task] = parent
 				if from != "worker" || a.Mode != "status_only" {
-					d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode)
+					d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode).ResumeWorker = resumeWorker
 				}
 				result = a.Task
 				d.Receipts[key] = receipt{result, fp}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSenderSelectsSilentOrQueuedReturn(t *testing.T) {
@@ -171,7 +172,7 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 		t.Fatal(r)
 	}
 	d, _ = h.view()
-	if d.Tasks[id].WorkerPaused || d.Pending[len(d.Pending)-1].Thread != worker {
+	if d.Tasks[id].WorkerPaused || d.Pending[len(d.Pending)-1].Thread != worker || !d.Pending[len(d.Pending)-1].ResumeWorker {
 		t.Fatal("new instruction was not routed to the existing worker")
 	}
 	resumed := d.Pending[len(d.Pending)-2]
@@ -210,6 +211,31 @@ func TestDesktopStopNeedsAnOwningTurnMarker(t *testing.T) {
 	must(t, err)
 	if status != "completed" {
 		t.Fatal("a completed external turn was treated as interrupted")
+	}
+}
+
+func TestRestartingAnInterruptedQueueRequiresFreshInput(t *testing.T) {
+	stopped := int64(100)
+	turn := codexTurn{Status: "interrupted", CompletedAt: &stopped}
+	p := delivery{Event: envelope{SentAt: time.Unix(99, 0)}, ResumeWorker: true}
+	if p.afterInterrupt(turn) {
+		t.Fatal("stale submission resumed a stopped worker")
+	}
+	p.Event.SentAt = time.Unix(100, 50)
+	if !p.afterInterrupt(turn) {
+		t.Fatal("explicit same-second resume was lost")
+	}
+	p.ResumeWorker = false
+	if p.afterInterrupt(turn) {
+		t.Fatal("ambiguous timestamp resumed a stopped worker")
+	}
+	p.Event.SentAt = time.Unix(101, 0)
+	if !p.afterInterrupt(turn) {
+		t.Fatal("a fresh instruction from an older snapshot could not resume")
+	}
+	turn.Status = "inProgress"
+	if p.afterInterrupt(turn) {
+		t.Fatal("active turn was interrupted by a queued submission")
 	}
 }
 

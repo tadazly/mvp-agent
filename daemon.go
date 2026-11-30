@@ -162,13 +162,16 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 				return false, err
 			}
 		}
-		exists, err := n.runtime.queued(ctx, p.Thread, p.Event.ID)
+		exists, headID, err := n.runtime.queued(ctx, p.Thread, p.Event.ID)
 		if err != nil {
 			return false, err
 		}
 		if exists {
 			if !p.Admitted {
 				return false, n.markEvent(p.Event.ID, true)
+			}
+			if headID != "" && p.Event.To == "worker" {
+				return false, n.resumeQueuedWorker(ctx, p, headID)
 			}
 			return false, nil
 		}
@@ -238,6 +241,37 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 		return false, err
 	}
 	return false, n.markEvent(p.Event.ID, true)
+}
+
+// Codex holds the native queue after an interrupt. Start the exact queued
+// submission only for a fresh instruction on the plugin's own idle worker.
+func (n *node) resumeQueuedWorker(ctx context.Context, p delivery, headID string) error {
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
+	d, _ := n.view()
+	t := d.Tasks[p.Event.Task]
+	if !d.Host.Enabled || t.WorkerPaused || t.Task.Worker != p.Thread {
+		return nil
+	}
+	thread, err := n.runtime.info(ctx, p.Thread)
+	if err != nil || thread.Status.Type != "idle" {
+		return err
+	}
+	turns, _, err := n.runtime.turns(ctx, p.Thread, "", 1)
+	if err != nil || len(turns) != 1 || !p.afterInterrupt(turns[0]) {
+		return err
+	}
+	return n.runtime.call(ctx, "thread/queue/start", fields{"threadId": p.Thread, "queuedSubmissionId": headID}, nil)
+}
+
+func (p delivery) afterInterrupt(turn codexTurn) bool {
+	if turn.Status != "interrupted" || turn.CompletedAt == nil || p.Event.SentAt.IsZero() {
+		return false
+	}
+	// The runtime stores whole seconds. The durable explicit-resume flag resolves
+	// a same-second stop and resume. Older snapshots can use the strict ordering.
+	sent, stopped := p.Event.SentAt.Unix(), *turn.CompletedAt
+	return sent > stopped || (sent == stopped && p.ResumeWorker)
 }
 
 func (n *node) pauseNotifications(p delivery) error {

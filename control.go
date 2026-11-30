@@ -111,6 +111,7 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 			if !s.Host.Enabled || s.Host.Dispatcher != d.Host.Dispatcher || t.Task.Worker != thread {
 				return errAccess
 			}
+			resumeWorker := t.WorkerPaused
 			t.WorkerPaused = false
 			if from == "origin" {
 				t.Task.addOriginUpdate(a.Text, "queued")
@@ -119,7 +120,7 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 				s.reportWorkerState(&t, "running", "工作会话已收到新的工作指示。", time.Now().UTC())
 			}
 			s.Tasks[a.Task] = t
-			s.emit(t, from, to, a.Text, t.Task.State)
+			s.emit(t, from, to, a.Text, t.Task.State).ResumeWorker = resumeWorker
 			s.Receipts[key] = receipt{a.Task, fp}
 			return nil
 		})
