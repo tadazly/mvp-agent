@@ -20,6 +20,7 @@ def main():
         result = subprocess.run(
             [str(binary), "mcp"], input=wire, capture_output=True, text=True,
             encoding="utf-8", timeout=20, check=True, cwd=data,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env={**os.environ, "MVP_AGENT_HOME": data},
         )
     init, listed = [json.loads(line)["result"] for line in result.stdout.splitlines()]
