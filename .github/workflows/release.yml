@@ -8,6 +8,10 @@ on:
       source_sha:
         description: Verified commit on main
         required: true
+      ci_run:
+        description: Successful CI run to publish (defaults to the latest for this commit)
+      macos_sha256:
+        description: SHA-256 verified on Apple Silicon when CI cross-compiled the macOS file
 
 concurrency:
   group: plugin-release
@@ -24,64 +28,45 @@ env:
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.ci.outputs.run_id }}
+      mac_artifact: ${{ steps.ci.outputs.mac_artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Verify immutable inputs and CI
+        id: ci
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN: ${{ inputs.ci_run }}
+          MACOS_SHA256: ${{ inputs.macos_sha256 }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main && "$SOURCE" =~ ^[0-9a-f]{40}$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$SOURCE" == "$(git rev-parse origin/main)" && "$SOURCE" == "$(git rev-parse HEAD)" ]]
           [[ "$VERSION" == "$(python scripts/plugin_kit.py info --field version)" ]]
           if git rev-parse -q --verify "refs/tags/v$VERSION" || gh release view "v$VERSION" >/dev/null 2>&1; then exit 1; fi
-          [[ "$(gh run list --workflow ci.yml --commit "$SOURCE" --branch main --status success --json conclusion --jq 'length')" -gt 0 ]]
           python scripts/plugin_kit.py check
-
-  build:
-    needs: preflight
-    strategy:
-      matrix:
-        include:
-          - {runner: windows-latest, arch: amd64, file: mvp-agent.exe, label: windows-amd64}
-          - {runner: macos-15, arch: arm64, file: mvp-agent, label: darwin-arm64}
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_sha }}
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-          check-latest: true
-          cache: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Compile and exercise the release binary
-        shell: bash
-        env:
-          FILE: ${{ matrix.file }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          [[ "$(go env GOARCH)" == "$ARCH" ]]
-          mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o "dist/$FILE" .
-          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -mode=binary "dist/$FILE"
-          python scripts/smoke.py "dist/$FILE"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.label }}
-          path: dist/${{ matrix.file }}
+          runs="$(gh run list --workflow ci.yml --commit "$SOURCE" --branch main --status success --limit 100 --json event,databaseId --jq '.[] | select(.event == "push" or .event == "workflow_dispatch") | .databaseId')"
+          run_id="${REQUESTED_RUN:-$(head -n1 <<< "$runs")}"
+          [[ "$run_id" =~ ^[0-9]+$ ]] && grep -Fxq "$run_id" <<< "$runs" || exit 1
+          artifacts="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" --jq '.artifacts[] | select(.expired == false) | .name')"
+          grep -Fxq windows-amd64 <<< "$artifacts"
+          mac_artifact=darwin-arm64
+          if ! grep -Fxq "$mac_artifact" <<< "$artifacts"; then
+            mac_artifact=darwin-arm64-cross
+            grep -Fxq "$mac_artifact" <<< "$artifacts"
+            [[ "$MACOS_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "Supply the SHA-256 of the file tested on Apple Silicon."; exit 1; }
+          fi
+          printf 'run_id=%s\nmac_artifact=%s\n' "$run_id" "$mac_artifact" >> "$GITHUB_OUTPUT"
 
   publish:
-    needs: build
+    needs: preflight
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,15 +74,27 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          pattern: '*'
+          name: windows-amd64
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.preflight.outputs.run_id }}
           path: plugins/mvp-agent/bin
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.preflight.outputs.mac_artifact }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.preflight.outputs.run_id }}
+          path: plugins/mvp-agent/bin
       - name: Publish distribution tag and release
         env:
           GH_TOKEN: ${{ github.token }}
+          MACOS_SHA256: ${{ inputs.macos_sha256 }}
         run: |
           set -euo pipefail
           bin=plugins/mvp-agent/bin
+          if [[ -n "$MACOS_SHA256" ]]; then
+            [[ "$MACOS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$MACOS_SHA256" "$bin/mvp-agent" | sha256sum -c -
+          fi
           chmod +x "$bin/mvp-agent"
           git add -f "$bin/mvp-agent" "$bin/mvp-agent.exe"
           git update-index --chmod=+x "$bin/mvp-agent"

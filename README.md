@@ -64,7 +64,9 @@ python scripts/plugin_kit.py sync
 python scripts/plugin_kit.py check
 ```
 
-源分支保存 Go 源码和插件清单。CI 在目标系统运行协议冒烟检查。Release 工作流按通过 CI 的源提交构建两个平台，将可执行文件写入版本标签并创建 GitHub Release。市场从该标签的 `plugins/mvp-agent` 目录安装。版本变化见 [CHANGELOG](CHANGELOG.md)。
+源分支保存 Go 源码和插件清单。CI 执行测试、漏洞检查和原生协议冒烟检查。Release 从同一源提交通过的 CI 运行中提取两个平台的文件，写入版本标签并创建 GitHub Release。市场从该标签的 `plugins/mvp-agent` 目录安装。版本变化见 [CHANGELOG](CHANGELOG.md)。
+
+Apple Silicon 托管运行器容量不足时，可手动用 `macos-15-intel` 运行 CI。在 Apple Silicon 上用 `python scripts/smoke.py <文件路径>` 检查该次 CI 的 `darwin-arm64-cross` 文件，再向 Release 传入该次 `ci_run` 和文件的 `macos_sha256`。Release 会复核散列。
 
 ## 许可
 

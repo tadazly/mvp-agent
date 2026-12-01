@@ -3,6 +3,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS test runner
+        type: choice
+        options: [macos-15, macos-26, macos-15-intel]
+        default: macos-15
 
 permissions:
   contents: read
@@ -11,7 +18,7 @@ jobs:
   verify:
     strategy:
       matrix:
-        os: [windows-latest, macos-15]
+        os: [windows-latest, "${{ inputs.macos_runner || 'macos-15' }}"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +37,7 @@ jobs:
           GOTOOLCHAIN: local
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: Build and verify native plugin
+        id: package
         shell: bash
         run: |
           set -euo pipefail
@@ -40,3 +48,21 @@ jobs:
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -mode=binary "$program"
           python scripts/smoke.py "$program"
           python scripts/plugin_kit.py check
+          case "$(go env GOOS)/$(go env GOARCH)" in
+            windows/amd64) artifact=windows-amd64 ;;
+            darwin/arm64) artifact=darwin-arm64 ;;
+            darwin/amd64)
+              artifact=darwin-arm64-cross
+              GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "$program" .
+              lipo -verify_arch arm64 "$program"
+              go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -mode=binary "$program"
+              ;;
+            *) exit 1 ;;
+          esac
+          printf 'name=%s\npath=%s\n' "$artifact" "$program" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
