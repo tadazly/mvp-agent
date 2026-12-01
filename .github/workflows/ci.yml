@@ -54,7 +54,7 @@ jobs:
             darwin/amd64)
               artifact=darwin-arm64-cross
               GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "$program" .
-              lipo -verify_arch arm64 "$program"
+              lipo "$program" -verify_arch arm64
               go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -mode=binary "$program"
               ;;
             *) exit 1 ;;
