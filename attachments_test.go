@@ -30,13 +30,21 @@ func (v *countUpload) RoundTrip(r *http.Request) (*http.Response, error) {
 	return v.RoundTripper.RoundTrip(r)
 }
 
+// sendAttachments resolves the chat workspace before passing it to snapshot.
+func snapshotWorkspace(t *testing.T) string {
+	t.Helper()
+	root, err := workspace(t.TempDir())
+	must(t, err)
+	return root
+}
+
 func TestFileResumeRoutesAndReceipts(t *testing.T) {
 	ctx := context.Background()
 	h, c, hub, l := pairTest(t)
 	must(t, c.checkFilePeer(ctx, l))
 	origin, id := uuid(), uuid()
 	data := bytes.Repeat([]byte("01234567"), int(fileChunk/8)+49)
-	source := t.TempDir()
+	source := snapshotWorkspace(t)
 	name := "样本.bin"
 	must(t, os.WriteFile(filepath.Join(source, name), data, 0600))
 	ref, err := c.snapshot(ctx, source, id, name, maxFileSize)
@@ -124,7 +132,7 @@ func TestFileIsolationEmptyAndDigestFailure(t *testing.T) {
 	h, c, hub, l := pairTest(t)
 	must(t, c.checkFilePeer(ctx, l))
 	origin, id := uuid(), uuid()
-	source := t.TempDir()
+	source := snapshotWorkspace(t)
 	must(t, os.WriteFile(filepath.Join(source, "empty"), nil, 0600))
 	ref, err := c.snapshot(ctx, source, id, "empty", maxFileSize)
 	must(t, err)
@@ -174,7 +182,7 @@ func TestFileIsolationEmptyAndDigestFailure(t *testing.T) {
 
 func TestRecoverOnlyUncommittedSnapshots(t *testing.T) {
 	n := testNode(t)
-	root, id := t.TempDir(), uuid()
+	root, id := snapshotWorkspace(t), uuid()
 	must(t, os.WriteFile(filepath.Join(root, "sample"), []byte("snapshot"), 0600))
 	keep, err := n.snapshot(context.Background(), root, id, "sample", maxFileSize)
 	must(t, err)
