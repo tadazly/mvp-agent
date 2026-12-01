@@ -48,10 +48,12 @@ func (n *node) checkFilePeer(ctx context.Context, l link) error {
 		return errors.New("主机不支持当前附件协议")
 	}
 	return n.update(func(d *db) error {
-		if d.Link == nil || *d.Link != l {
+		h, ok := d.Hosts[l.Pin]
+		if !ok || h.Link != l {
 			return errAccess
 		}
-		d.HostFiles = true
+		h.Files = true
+		d.Hosts[l.Pin] = h
 		return nil
 	})
 }
@@ -96,7 +98,7 @@ func (n *node) serveFile(w http.ResponseWriter, r *http.Request, peer string) {
 	d, _ := n.view()
 	a := d.Tasks[id]
 	index := a.Task.fileIndex(fid)
-	if !d.Host.Enabled || a.Peer != peer || a.Task.Origin != r.Header.Get(fileOrigin) || index < 0 {
+	if !d.Host.Enabled || !d.Peers[peer] || a.Peer != peer || a.Task.Origin != r.Header.Get(fileOrigin) || index < 0 {
 		http.NotFound(w, r)
 		return
 	}

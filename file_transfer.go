@@ -32,6 +32,10 @@ type fileAttempt struct {
 // The origin initiates both directions. Large transfers never occupy the message
 // outbox, the SSE reader or a Codex turn. Only one job owns a given partial file.
 func (n *node) transferFiles(ctx context.Context) {
+	n.eachHost(ctx, n.transferHostFiles)
+}
+
+func (n *node) transferHostFiles(ctx context.Context, l link) {
 	const parallel = 3
 	running := map[string]bool{}
 	retries := map[string]retry{}
@@ -46,25 +50,26 @@ func (n *node) transferFiles(ctx context.Context) {
 				offering[m.Task+"/"+f.ID] = true
 			}
 		}
-		if d.Link != nil {
-			for _, t := range d.Local {
-				for _, f := range t.Attachments {
-					if len(running) >= parallel {
-						break
-					}
-					j := fileJob{t.ID, t.Origin, f, *d.Link}
-					key := j.key()
-					if f.PeerReceived || (!f.FromOrigin && !f.Shared) || offering[key] || running[key] || time.Now().Before(retries[key].next) {
-						continue
-					}
-					running[key] = true
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						err := n.transferFile(ctx, j)
-						done <- fileAttempt{key, err}
-					}()
+		for _, t := range d.Local {
+			if t.HostID != l.Pin {
+				continue
+			}
+			for _, f := range t.Attachments {
+				if len(running) >= parallel {
+					break
 				}
+				j := fileJob{t.ID, t.Origin, f, l}
+				key := j.key()
+				if f.PeerReceived || (!f.FromOrigin && !f.Shared) || offering[key] || running[key] || time.Now().Before(retries[key].next) {
+					continue
+				}
+				running[key] = true
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					err := n.transferFile(ctx, j)
+					done <- fileAttempt{key, err}
+				}()
 			}
 		}
 		select {

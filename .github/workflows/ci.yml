@@ -17,13 +17,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: go vet ./...
       - run: go test ./...
+      - name: Check reachable Go vulnerabilities
+        env:
+          GOTOOLCHAIN: local
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: Build and verify native plugin
         shell: bash
         run: |
@@ -32,5 +37,6 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then program+=.exe; fi
           mkdir -p plugins/mvp-agent/bin
           go build -trimpath -ldflags="-s -w" -o "$program" .
+          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -mode=binary "$program"
           python scripts/smoke.py "$program"
           python scripts/plugin_kit.py check

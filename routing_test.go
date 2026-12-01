@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func testNode(t *testing.T) *node {
+func testNode(t testing.TB) *node {
 	t.Helper()
 	dir := t.TempDir()
 	s, err := openStore(dir)
@@ -23,30 +23,35 @@ func testNode(t *testing.T) *node {
 	}
 	return &node{store: s, dir: dir}
 }
-func must(t *testing.T, err error) {
+func must(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
 }
-func pairTest(t *testing.T) (*node, *node, string, link) {
+func pairTest(t testing.TB) (*node, *node, string, link) {
 	t.Helper()
 	host, client := testNode(t), testNode(t)
 	hub := uuid()
 	out, err := host.host(context.Background(), hub, args{Listen: "127.0.0.1:0", Workspace: host.dir})
 	must(t, err)
-	t.Cleanup(func() { host.lan.server.Close() })
+	t.Cleanup(func() {
+		if host.lan != nil {
+			host.lan.server.Close()
+		}
+	})
 	code := out.(fields)["code"].(string)
-	_, err = client.pair(context.Background(), code)
+	thread := uuid()
+	_, err = client.pair(context.Background(), thread, args{Code: code})
 	must(t, err)
-	_, err = client.pair(context.Background(), code)
+	_, err = client.pair(context.Background(), thread, args{Code: code})
 	must(t, err)
-	_, err = testNode(t).pair(context.Background(), code)
+	_, err = testNode(t).pair(context.Background(), uuid(), args{Code: code})
 	if err == nil {
 		t.Fatal("second device reused invitation")
 	}
 	d, _ := client.view()
-	return host, client, hub, *d.Link
+	return host, client, hub, d.Hosts[d.defaultHost(thread)].Link
 }
 
 func TestTwoOriginsOnOnePairedDevice(t *testing.T) {

@@ -21,12 +21,16 @@ type toolDef struct {
 func tool(name, desc string, props map[string]string, required ...string) toolDef {
 	p := fields{}
 	for k, v := range props {
+		if k == "allowFrom" {
+			p[k] = fields{"type": "array", "items": fields{"type": "string"}, "maxItems": maxAllowedSources, "description": v}
+			continue
+		}
 		if k == "files" || k == "attachmentIds" {
 			p[k] = fields{"type": "array", "items": fields{"type": "string"}, "maxItems": maxSendFiles, "description": v}
 			continue
 		}
 		typ := "string"
-		if k == "stop" || k == "resume" {
+		if k == "stop" || k == "resume" || k == "listPeers" {
 			typ = "boolean"
 		}
 		if k == "originRevision" {
@@ -42,10 +46,16 @@ func tool(name, desc string, props map[string]string, required ...string) toolDe
 }
 
 var operations = []toolDef{
-	tool("host", "将当前专用聊天绑定为主调度，签发十分钟有效的一次性配对码，或停止共享。", map[string]string{"listen": "本机局域网 IP:端口，0 自动选端口。", "workspace": "授权的本机项目目录，默认当前聊天的项目。", "stop": "停止共享，由当前绑定的调度调用。"}),
-	tool("pair", "本机使用配对码连接一个主机。同一台委托电脑的其他聊天复用连接。", map[string]string{"code": "主机提供的完整配对码。"}, "code"),
+	tool("host", "绑定主调度、签发十分钟有效的配对码，或由绑定的调度管理入站访问。", map[string]string{
+		"listen": "本机局域网 IP:端口，0 自动选端口。", "workspace": "授权的本机项目目录，默认当前聊天的项目。", "stop": "停止共享。",
+		"allowFrom": "允许连接的来源 IP 或私网 CIDR。单独传此项只更新已有主调度的规则，空数组恢复私网来源。首次共享时同时传 workspace 或 listen。",
+		"listPeers": "单独使用，查看设备 ID、配对来源、访问规则和连接拒绝计数。", "revokePeerId": "单独使用，从此主机永久撤销指定设备凭据。",
+	}),
+	tool("hosts", "列出本设备已配对的主机及当前聊天的默认主机。", nil),
+	tool("pair", "用配对码添加主机，或选用已配对主机作为当前聊天的默认目标。", map[string]string{"code": "新配对时传完整配对码。", "hostId": "选择已有主机时传 hosts 中的 ID，与 code 二选一。", "name": "可选，用用户提供的名称给这台主机添加本地备注。"}),
 	tool("send", "由发送 Agent 按用户意图选择投递。普通进度可只存状态，新指示可排队、引导活动工作回合或中断它。", map[string]string{
 		"taskId": "新任务省略，其他消息必填。", "text": "任务或回报的正文。interrupt 时可省略。", "requestId": "本次操作的稳定标识，重试原样复用。",
+		"hostId":         "可选，仅新任务可指定目标，取 hosts 中的 ID。省略时用当前聊天的默认主机。",
 		"mode":           "status_only 只记回报，queue 入队（缺省）。steer 引导正在执行的同任务回合，interrupt 结束它。检查 deliveryStatus，不可用时由你另选。",
 		"to":             "origin、dispatcher 或 worker。首次委托到 dispatcher。委托方可用 to=worker 直接向本任务工作聊天排队、引导或中断。委托方的实时控制默认到 worker。",
 		"expectedTurnId": "可选，将 steer 或 interrupt 限定到这个回合。",
@@ -117,10 +127,11 @@ func mcp(dir string, in io.Reader, out io.Writer) error {
 		switch r.Method {
 		case "initialize":
 			var saved struct {
-				Host struct{ Enabled bool }
-				Link *link
+				Host  struct{ Enabled bool }
+				Link  *link
+				Hosts map[string]json.RawMessage
 			}
-			if readJSON(filepath.Join(dir, "state.json"), &saved) == nil && (saved.Host.Enabled || saved.Link != nil) {
+			if readJSON(filepath.Join(dir, "state.json"), &saved) == nil && (saved.Host.Enabled || saved.Link != nil || len(saved.Hosts) > 0) {
 				go func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cancel()

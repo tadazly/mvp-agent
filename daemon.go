@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -56,65 +57,119 @@ func (r retry) after(id string, err error, delay time.Duration) retry {
 	r.next = time.Now().Add(delay)
 	return r
 }
-func (n *node) outgoing(ctx context.Context) {
+
+// Each certificate owns independent connections. On re-pair, finish the old
+// worker before starting its replacement, including any partial file write.
+func (n *node) eachHost(ctx context.Context, run func(context.Context, link)) {
+	type worker struct {
+		link   link
+		cancel context.CancelFunc
+	}
+	active := map[string]worker{}
+	done := make(chan string)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for ctx.Err() == nil {
+		d, changed := n.view()
+		for id, w := range active {
+			if d.Hosts[id].Link != w.link {
+				w.cancel()
+			}
+		}
+		for id, h := range d.Hosts {
+			if _, ok := active[id]; ok {
+				continue
+			}
+			child, cancel := context.WithCancel(ctx)
+			active[id] = worker{h.Link, cancel}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer cancel()
+				run(child, h.Link)
+				select {
+				case done <- id:
+				case <-ctx.Done():
+				}
+			}()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-done:
+			delete(active, id)
+		case <-changed:
+		}
+	}
+}
+
+func (n *node) outgoing(ctx context.Context) { n.eachHost(ctx, n.sendOutbox) }
+
+func (n *node) sendOutbox(ctx context.Context, l link) {
 	retries := map[string]retry{}
 	for ctx.Err() == nil {
 		d, ch := n.view()
-		if d.Link != nil {
-			visited := map[string]bool{}
-			for _, m := range d.Outbox {
-				if visited[m.Task] {
-					continue
-				}
-				visited[m.Task] = true
-				if time.Now().Before(retries[m.ID].next) {
-					continue
-				}
-				c, cancel := context.WithTimeout(ctx, 12*time.Second)
-				err := post(c, pinned(*d.Link), d.Link.URL, "/v1/send", d.Link.Token, m, nil)
-				cancel()
-				if err == nil {
-					err = n.update(func(db *db) error {
-						for i, x := range db.Outbox {
-							if x.ID == m.ID {
-								db.Outbox = append(db.Outbox[:i], db.Outbox[i+1:]...)
-								break
-							}
+		visited := map[string]bool{}
+		for _, m := range d.Outbox {
+			if d.Local[m.Task].HostID != l.Pin || visited[m.Task] {
+				continue
+			}
+			visited[m.Task] = true
+			if time.Now().Before(retries[m.ID].next) {
+				continue
+			}
+			c, cancel := context.WithTimeout(ctx, 12*time.Second)
+			err := post(c, pinned(l), l.URL, "/v1/send", l.Token, m, nil)
+			cancel()
+			if err == nil {
+				err = n.update(func(db *db) error {
+					for i, x := range db.Outbox {
+						if x.ID == m.ID {
+							db.Outbox = append(db.Outbox[:i], db.Outbox[i+1:]...)
+							break
 						}
-						t := db.Local[m.Task]
-						if m.New && t.State == "queued" {
-							t.State = "accepted"
-							t.Updated = time.Now().UTC()
-							db.Local[m.Task] = t
-						}
-						return nil
-					})
-				}
-				if err == nil {
-					delete(retries, m.ID)
-				} else {
-					for _, f := range m.Files {
-						n.fileProgress.Store(m.Task+"/"+f.ID, transferProgress{detail: err.Error()})
 					}
-					retries[m.ID] = retries[m.ID].after(m.ID, err, time.Second)
+					t := db.Local[m.Task]
+					if m.New && t.State == "queued" {
+						t.State = "accepted"
+						t.Updated = time.Now().UTC()
+						db.Local[m.Task] = t
+					}
+					return nil
+				})
+			}
+			if err == nil {
+				delete(retries, m.ID)
+			} else {
+				for _, f := range m.Files {
+					n.fileProgress.Store(m.Task+"/"+f.ID, transferProgress{detail: err.Error()})
 				}
+				retries[m.ID] = retries[m.ID].after(m.ID, err, time.Second)
 			}
 		}
 		waitChange(ctx, ch, time.Second)
 	}
 }
 func (n *node) events(ctx context.Context) {
-	for ctx.Err() == nil {
-		d, ch := n.view()
-		if d.Link == nil {
-			waitChange(ctx, ch, 15*time.Second)
-			continue
+	n.eachHost(ctx, func(ctx context.Context, l link) {
+		var reconnect retry
+		for ctx.Err() == nil {
+			started := time.Now()
+			c, cancel := context.WithTimeout(ctx, 100*time.Second)
+			err := n.subscribe(c, l)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			// Reconnect promptly after a healthy stream. Back off repeated
+			// failures, including a host that has revoked this credential.
+			if time.Since(started) >= 2*eventHeartbeat {
+				err = nil
+			}
+			reconnect = reconnect.after("事件连接 "+l.URL, err, time.Second)
+			waitChange(ctx, nil, time.Until(reconnect.next))
 		}
-		c, cancel := context.WithTimeout(ctx, 100*time.Second)
-		_ = n.subscribe(c, *d.Link)
-		cancel()
-		waitChange(ctx, nil, time.Second)
-	}
+	})
 }
 
 // A laptop's saved LAN interface may come up after the local service.
@@ -123,7 +178,7 @@ func (n *node) restoreListener(ctx context.Context) {
 		n.hostMu.Lock()
 		d, _ := n.view()
 		if n.lan == nil && d.Host.Enabled {
-			if lan, err := n.startLAN(d.Host.Listen); err == nil {
+			if lan, err := n.startLAN(d.Host.Listen, d.Host.AllowFrom); err == nil {
 				n.lan = lan
 			}
 		}
@@ -383,7 +438,7 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			n.hostMu.Lock()
 			listening := n.lan != nil
 			n.hostMu.Unlock()
-			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2})
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1})
 		case r.Method == "POST" && r.URL.Path == "/quit":
 			response(w, fields{"stopping": true})
 			stop()
@@ -439,7 +494,7 @@ func runNode(dir string) error {
 	defer n.runtime.close()
 	d, _ := n.view()
 	if d.Host.Enabled {
-		n.lan, err = n.startLAN(d.Host.Listen)
+		n.lan, err = n.startLAN(d.Host.Listen, d.Host.AllowFrom)
 		if err != nil {
 			log.Printf("恢复主机监听失败，可再次调用 host: %v", err)
 		}
@@ -574,17 +629,16 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	if op == "host" && !a.Stop || op == "pair" || len(a.Files)+len(a.AttachmentIDs) > 0 {
-		var health struct {
-			Version      string
-			PairProtocol int
-		}
-		if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
-			return nil, err
-		}
-		if health.PairProtocol != 2 {
-			return nil, fmt.Errorf("本机仍在运行旧版后台 %s。现有任务结束后运行 mvp-agent service stop，再重试即可加载已安装的新版", health.Version)
-		}
+	var health struct {
+		Version       string
+		MultiHost     bool
+		LANProtection int
+	}
+	if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
+		return nil, err
+	}
+	if !health.MultiHost || (op == "host" && !a.Stop && health.LANProtection < 1) {
+		return nil, fmt.Errorf("本机仍在运行旧版后台 %s。现有任务结束后运行 mvp-agent service stop，再重试即可加载已安装的新版", health.Version)
 	}
 	var result any
 	err = post(ctx, localHTTP, e.URL, "/call", e.Token, command{op, thread, a}, &result)
@@ -626,5 +680,5 @@ func serviceInfo(dir string) (any, error) {
 		}
 	}
 	sort.Strings(threads)
-	return fields{"running": probeErr == nil, "version": health.Version, "listening": health.Listening, "sharing": s.Host.Enabled, "dispatcherThreadId": s.Host.Dispatcher, "listen": s.Host.Listen, "paired": s.Link != nil, "outgoing": len(s.Outbox), "pending": len(s.Pending), "pendingThreads": threads, "recentErrors": issues}, nil
+	return fields{"running": probeErr == nil, "version": health.Version, "listening": health.Listening, "sharing": s.Host.Enabled, "dispatcherThreadId": s.Host.Dispatcher, "listen": s.Host.Listen, "paired": len(s.Hosts) > 0, "pairedHostCount": len(s.Hosts), "outgoing": len(s.Outbox), "pending": len(s.Pending), "pendingThreads": threads, "recentErrors": issues}, nil
 }

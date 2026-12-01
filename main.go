@@ -30,7 +30,7 @@ func install() error {
 }
 
 const usage = `mvp-agent install | mcp | serve | service status | service stop | version
-mvp-agent <host|pair|send|status|history|work> [--thread UUID] [--json JSON | --stdin]
+mvp-agent <host|hosts|pair|send|status|history|work> [--thread UUID] [--json JSON | --stdin]
 从 Codex 中使用插件时自动识别当前聊天。CLI 的 --thread 默认取 CODEX_THREAD_ID。
 `
 

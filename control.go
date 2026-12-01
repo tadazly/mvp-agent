@@ -14,6 +14,7 @@ type controlRequest struct {
 
 type controlResult struct {
 	Task          string   `json:"taskId"`
+	HostID        string   `json:"hostId,omitempty"`
 	Mode          string   `json:"mode"`
 	Status        string   `json:"deliveryStatus"`
 	Turn          string   `json:"turnId,omitempty"`
@@ -23,6 +24,9 @@ type controlResult struct {
 }
 
 func (n *node) control(ctx context.Context, caller string, a args) (any, error) {
+	if !validID(a.Task) {
+		return nil, errors.New("工作控制需要有效的 taskId")
+	}
 	d, _ := n.view()
 	if _, reserved := d.FileSteers[digest(caller+"\x00"+a.Task+"\x00"+a.Key)]; reserved && !a.fileSteer {
 		return nil, errRequest
@@ -30,11 +34,12 @@ func (n *node) control(ctx context.Context, caller string, a args) (any, error) 
 	if t, ok := d.Tasks[a.Task]; ok && (caller == d.Host.Dispatcher || caller == t.Task.Worker) {
 		return n.hostControl(ctx, "", caller, a)
 	}
-	if t, ok := d.Local[a.Task]; !ok || t.Origin != caller || d.Link == nil {
-		return nil, errAccess
+	h, err := d.originHost(caller, a.Task, "")
+	if err != nil {
+		return nil, err
 	}
 	var result controlResult
-	err := post(ctx, pinned(*d.Link), d.Link.URL, "/v1/control", d.Link.Token, controlRequest{caller, a}, &result)
+	err = post(ctx, pinned(h.Link), h.Link.URL, "/v1/control", h.Link.Token, controlRequest{caller, a}, &result)
 	if err == nil && result.Status == "applied" && result.Mode == "steer" {
 		result.Notification = returnNotice
 	}
@@ -125,7 +130,7 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 	if result.Mode == "queue" {
 		err := n.update(func(s *db) error {
 			t := s.Tasks[a.Task]
-			if !s.Host.Enabled || s.Host.Dispatcher != d.Host.Dispatcher || t.Task.Worker != thread {
+			if !s.Host.Enabled || (peer != "" && !s.Peers[peer]) || s.Host.Dispatcher != d.Host.Dispatcher || t.Task.Worker != thread {
 				return errAccess
 			}
 			resumeWorker := t.WorkerPaused
@@ -163,7 +168,7 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 	result.Detail = "请核对任务状态；相同 requestId 不会再次执行控制。"
 	var revision int
 	err = n.update(func(s *db) error {
-		if !s.Host.Enabled || s.Host.Dispatcher != d.Host.Dispatcher || s.Tasks[a.Task].Task.Worker != t.Task.Worker {
+		if !s.Host.Enabled || (peer != "" && !s.Peers[peer]) || s.Host.Dispatcher != d.Host.Dispatcher || s.Tasks[a.Task].Task.Worker != t.Task.Worker {
 			return errAccess
 		}
 		if _, used := s.Receipts[key]; used {

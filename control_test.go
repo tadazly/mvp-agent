@@ -21,7 +21,10 @@ func TestSenderSelectsSilentOrQueuedReturn(t *testing.T) {
 		d.Tasks[id] = assignment{Task: task, Peer: digest(l.Token)}
 		return nil
 	}))
-	must(t, c.update(func(d *db) error { d.Local[id] = newTask(id, origin, "initial task", "accepted"); return nil }))
+	must(t, c.update(func(d *db) error {
+		d.Local[id] = newOriginTask(id, origin, l.Pin, "initial task", "accepted")
+		return nil
+	}))
 	send := func(sender, text, mode, key string) {
 		_, err := h.invoke(context.Background(), "send", sender, args{Task: id, Text: text, Key: key, Mode: mode})
 		must(t, err)
@@ -69,7 +72,10 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 		d.Pending = []delivery{{Event: envelope{ID: event, Task: id, To: "worker"}, Thread: worker, Attempted: true, Admitted: true}}
 		return nil
 	}))
-	must(t, c.update(func(d *db) error { d.Local[id] = newTask(id, origin, "waiting for input", "running"); return nil }))
+	must(t, c.update(func(d *db) error {
+		d.Local[id] = newOriginTask(id, origin, l.Pin, "waiting for input", "running")
+		return nil
+	}))
 	requests, toServer := io.Pipe()
 	responses, toClient := io.Pipe()
 	w := &wire{in: toServer, calls: map[int64]chan rpcReply{}, done: make(chan struct{})}

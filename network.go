@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -31,10 +32,18 @@ import (
 
 type lanServer struct {
 	server       *http.Server
+	guard        *lanGuard
 	address, pin string
 }
 
-func validKey(s string) bool   { b, err := hex.DecodeString(s); return err == nil && len(b) == 32 }
+func validKey(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	var key [sha256.Size]byte
+	_, err := hex.Decode(key[:], []byte(s))
+	return err == nil
+}
 func lanIP(ip netip.Addr) bool { return ip.IsPrivate() || ip.IsLoopback() }
 func listenAddress(addr string) (string, error) {
 	if addr == "" {
@@ -98,7 +107,7 @@ func certFor(dir string) (tls.Certificate, string, error) {
 }
 func pinned(l link) *http.Client {
 	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 20 * time.Second}).DialContext,
-		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 10 * time.Second, DisableKeepAlives: true,
+		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 10 * time.Second, MaxResponseHeaderBytes: 16 << 10, DisableKeepAlives: true, DisableCompression: true,
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, // Trust the certificate fingerprint supplied out of band.
 			VerifyConnection: func(c tls.ConnectionState) error {
 				if len(c.PeerCertificates) == 0 {
@@ -134,6 +143,9 @@ func post(ctx context.Context, client *http.Client, base, route, token string, i
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	if out != nil {
+		if req.URL.Scheme == "https" {
+			return json.NewDecoder(io.LimitReader(resp.Body, 192<<10)).Decode(out)
+		}
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	return nil
@@ -143,14 +155,21 @@ func response(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 func incoming(w http.ResponseWriter, r *http.Request, v any) bool {
-	if err := decodeOne(http.MaxBytesReader(w, r.Body, 192<<10), v); err != nil {
+	return incomingLimit(w, r, v, 192<<10)
+}
+func incomingLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	if r.ContentLength > limit {
+		http.Error(w, "请求过大", http.StatusRequestEntityTooLarge)
+		return false
+	}
+	if err := decodeOne(http.MaxBytesReader(w, r.Body, limit), v); err != nil {
 		http.Error(w, "无效的请求", 400)
 		return false
 	}
 	return true
 }
 
-func (n *node) startLAN(addr string) (*lanServer, error) {
+func (n *node) startLAN(addr string, rules []netip.Prefix) (*lanServer, error) {
 	cert, pin, err := certFor(n.dir)
 	if err != nil {
 		return nil, err
@@ -159,9 +178,11 @@ func (n *node) startLAN(addr string) (*lanServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	srv := &http.Server{Handler: http.HandlerFunc(n.serveLAN), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 25 * time.Second, MaxHeaderBytes: 16 << 10}
-	go srv.Serve(tls.NewListener(listener, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}))
-	return &lanServer{srv, listener.Addr().String(), pin}, nil
+	guard := newLANGuard(listener, rules)
+	srv := &http.Server{Handler: http.HandlerFunc(n.serveLAN), ConnContext: lanConnContext, ErrorLog: log.New(guard, "", 0), DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 25 * time.Second, MaxHeaderBytes: 16 << 10}
+	go srv.Serve(tls.NewListener(guard, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}))
+	return &lanServer{server: srv, guard: guard, address: listener.Addr().String(), pin: pin}, nil
 }
 func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 	n.hostMu.Lock()
@@ -169,6 +190,41 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 	d, _ := n.view()
 	if d.Host.Enabled && d.Host.Dispatcher != thread {
 		return nil, errors.New("已有主调度，请先由原调度停止共享")
+	}
+	if a.ListPeers || a.RevokePeerID != "" {
+		if thread != d.Host.Dispatcher {
+			return nil, errAccess
+		}
+		if a.Stop || a.AllowFrom != nil || a.Workspace != "" || a.Listen != "" || (a.ListPeers && a.RevokePeerID != "") {
+			return nil, errors.New("设备管理操作需单独调用")
+		}
+		return n.managePeers(d, a)
+	}
+	rules := d.Host.AllowFrom
+	if a.AllowFrom != nil {
+		if a.Stop {
+			return nil, errors.New("更新来源规则和停止共享需分别调用")
+		}
+		var err error
+		rules, err = parseSources(*a.AllowFrom)
+		if err != nil {
+			return nil, err
+		}
+		if a.Workspace == "" && a.Listen == "" {
+			if d.Host.Dispatcher == "" {
+				return nil, errors.New("首次共享并限制来源时，请同时指定 workspace 或 listen")
+			}
+			if thread != d.Host.Dispatcher {
+				return nil, errAccess
+			}
+			if err := n.update(func(d *db) error { d.Host.AllowFrom = rules; return nil }); err != nil {
+				return nil, err
+			}
+			if n.lan != nil {
+				n.lan.guard.enforce(rules, "")
+			}
+			return fields{"sharing": d.Host.Enabled, "allowFrom": rules}, nil
+		}
 	}
 	if a.Stop {
 		if thread != d.Host.Dispatcher {
@@ -212,7 +268,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 	}
 	created := n.lan == nil
 	if created {
-		n.lan, err = n.startLAN(addr)
+		n.lan, err = n.startLAN(addr, rules)
 		if err != nil {
 			return nil, err
 		}
@@ -226,7 +282,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 	code, token, proofKey := newPairCode(n.lan.address)
 	expires := time.Now().UTC().Add(10 * time.Minute)
 	err = n.update(func(d *db) error {
-		d.Host = hostConfig{Dispatcher: thread, Workspace: dir, Listen: n.lan.address, Enabled: true}
+		d.Host = hostConfig{Dispatcher: thread, Workspace: dir, Listen: n.lan.address, Enabled: true, AllowFrom: rules}
 		for i, p := range d.Pending {
 			if p.Event.To == "dispatcher" {
 				d.Pending[i].Thread = thread
@@ -247,18 +303,23 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 		}
 		return nil, err
 	}
-	return fields{"dispatcherThreadId": thread, "listen": n.lan.address, "workspace": dir, "expires": expires, "code": code}, nil
+	if !created && a.AllowFrom != nil {
+		n.lan.guard.enforce(rules, "")
+	}
+	return fields{"dispatcherThreadId": thread, "listen": n.lan.address, "workspace": dir, "expires": expires, "code": code, "allowFrom": rules}, nil
 }
-func (n *node) pair(ctx context.Context, code string) (any, error) {
+func (n *node) pair(ctx context.Context, thread string, a args) (any, error) {
 	n.pairMu.Lock()
 	defer n.pairMu.Unlock()
-	offered, err := resolvePairCode(ctx, code)
+	if (a.Code == "") == (a.HostID == "") || !validHostName(a.Name) {
+		return nil, errors.New("用 code 添加主机，或用 hosts 中的 hostId 选择已有主机；名称最多 128 字节")
+	}
+	if a.Code == "" {
+		return n.selectHost(thread, a.HostID, a.Name, nil)
+	}
+	offered, err := resolvePairCode(ctx, a.Code)
 	if err != nil {
 		return nil, err
-	}
-	d, _ := n.view()
-	if d.Link != nil && d.Link.Pin != offered.Pin {
-		return nil, errors.New("此电脑已配对另一台主机")
 	}
 	seed, err := os.ReadFile(filepath.Join(n.dir, "device.key"))
 	if err != nil {
@@ -269,16 +330,34 @@ func (n *node) pair(ctx context.Context, code string) (any, error) {
 	if err = post(ctx, pinned(next), next.URL, "/v1/pair", offered.Token, fields{"deviceToken": next.Token}, nil); err != nil {
 		return nil, err
 	}
-	if err = n.update(func(d *db) error { d.Link = &next; return nil }); err != nil {
+	return n.selectHost(thread, next.Pin, a.Name, &next)
+}
+
+func (n *node) selectHost(thread, id, name string, next *link) (any, error) {
+	var selected hostInfo
+	err := n.update(func(d *db) error {
+		h, exists := d.Hosts[id]
+		if next != nil {
+			h.Link = *next
+		} else if !exists {
+			return errors.New("未知主机，请用 hosts 查看已配对主机")
+		}
+		if label := strings.TrimSpace(name); label != "" {
+			h.Name = label
+		}
+		d.Hosts[id], d.ChatHosts[thread] = h, id
+		selected = h.info()
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return fields{"paired": true, "host": next.URL}, nil
+	return fields{"paired": true, "hostId": selected.ID, "host": selected.URL, "name": selected.Name, "peerId": selected.PeerID}, nil
 }
 func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
-	addr, _, err := net.SplitHostPort(r.RemoteAddr)
-	ip, e := netip.ParseAddr(addr)
-	if err != nil || e != nil || !lanIP(ip.Unmap()) {
-		http.Error(w, "LAN only", 403)
+	conn, ok := r.Context().Value(lanContextKey{}).(*lanConn)
+	if !ok {
+		denyLAN(w, r, http.StatusForbidden)
 		return
 	}
 	if r.Method == "POST" && r.URL.Path == "/v2/pair/proof" {
@@ -286,39 +365,17 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	d, _ := n.view()
-	if !ok || !validKey(token) || !d.Host.Enabled {
-		http.Error(w, "unauthorized", 401)
+	if !ok || !validKey(token) {
+		denyLAN(w, r, http.StatusUnauthorized)
 		return
 	}
 	peer := digest(token)
 	if r.URL.Path == "/v1/pair" && r.Method == "POST" {
-		var p struct {
-			DeviceToken string `json:"deviceToken"`
-		}
-		if !incoming(w, r, &p) {
-			return
-		}
-		err := n.update(func(d *db) error {
-			i, ok := d.Invites[peer]
-			device := digest(p.DeviceToken)
-			if !d.Host.Enabled || !ok || !validKey(i.ProofKey) || time.Now().After(i.Expires) || !validKey(p.DeviceToken) || i.Paired != "" && i.Paired != device {
-				return errAccess
-			}
-			d.Peers[device] = true
-			i.Paired = device
-			d.Invites[peer] = i
-			return nil
-		})
-		if err != nil {
-			http.Error(w, "配对码无效或已使用", 403)
-			return
-		}
-		response(w, fields{"paired": true})
+		n.enroll(w, r, conn, peer)
 		return
 	}
-	if !d.Peers[peer] {
-		http.Error(w, "unauthorized", 401)
+	if !conn.authorize(n, peer) {
+		denyLAN(w, r, http.StatusUnauthorized)
 		return
 	}
 	switch {
@@ -366,7 +423,7 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		var a struct {
 			ID string `json:"eventId"`
 		}
-		if !incoming(w, r, &a) {
+		if !incomingLimit(w, r, &a, 1024) {
 			return
 		}
 		if !validID(a.ID) {
@@ -393,6 +450,17 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *node) removeDelivery(id, peer string) error {
+	d, _ := n.view()
+	found := false
+	for _, p := range d.Pending {
+		if p.Event.ID == id && p.Peer == peer {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
 	return n.update(func(d *db) error {
 		for i, p := range d.Pending {
 			if p.Event.ID == id && p.Peer == peer {
@@ -403,6 +471,9 @@ func (n *node) removeDelivery(id, peer string) error {
 		return nil
 	})
 }
+
+const eventHeartbeat = 12 * time.Second
+
 func (n *node) stream(w http.ResponseWriter, r *http.Request, peer string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -411,7 +482,7 @@ func (n *node) stream(w http.ResponseWriter, r *http.Request, peer string) {
 		return
 	}
 	sent := map[string]bool{}
-	heartbeat := time.NewTicker(12 * time.Second)
+	heartbeat := time.NewTicker(eventHeartbeat)
 	defer heartbeat.Stop()
 	for {
 		d, changed := n.view()

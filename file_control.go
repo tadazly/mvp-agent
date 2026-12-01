@@ -33,8 +33,13 @@ func (n *node) steerFiles(ctx context.Context, caller string, a args) (any, erro
 	d, _ := n.view()
 	t, ok := d.Tasks[a.Task]
 	local := ok && (caller == d.Host.Dispatcher || caller == t.Task.Worker)
-	if !local && (d.Link == nil || d.Local[a.Task].Origin != caller) {
-		return nil, errAccess
+	var h pairedHost
+	if !local {
+		var err error
+		h, err = d.originHost(caller, a.Task, "")
+		if err != nil {
+			return nil, err
+		}
 	}
 	key, fp := digest(caller+"\x00"+a.Task+"\x00"+a.Key), signature(a)
 	plan, exists := d.FileSteers[key]
@@ -45,7 +50,7 @@ func (n *node) steerFiles(ctx context.Context, caller string, a args) (any, erro
 		if local {
 			result, err = n.fileTurn(ctx, "", caller, probe)
 		} else {
-			err = post(ctx, pinned(*d.Link), d.Link.URL, "/v1/files/turn", d.Link.Token, controlRequest{caller, probe}, &result)
+			err = post(ctx, pinned(h.Link), h.Link.URL, "/v1/files/turn", h.Link.Token, controlRequest{caller, probe}, &result)
 		}
 		if err != nil {
 			return nil, err

@@ -139,7 +139,7 @@ func TestFileIsolationEmptyAndDigestFailure(t *testing.T) {
 	create := submission{ID: uuid(), Task: id, Origin: origin, Text: "file", New: true, Files: []fileRef{ref}}
 	must(t, h.accept(digest(l.Token), create))
 	must(t, c.update(func(d *db) error {
-		v := newTask(id, origin, "file", "accepted")
+		v := newOriginTask(id, origin, l.Pin, "file", "accepted")
 		if err := v.registerFiles([]fileRef{ref}, true, true, false); err != nil {
 			return err
 		}
@@ -225,7 +225,7 @@ func TestSteerWithNewFilePinsTurnAndSilentUpload(t *testing.T) {
 		d.Pending = []delivery{{Event: envelope{ID: event, Task: id, To: "worker"}, Thread: worker, Attempted: true, Admitted: true}}
 		return nil
 	}))
-	must(t, c.update(func(d *db) error { d.Local[id] = newTask(id, origin, "start", "running"); return nil }))
+	must(t, c.update(func(d *db) error { d.Local[id] = newOriginTask(id, origin, link.Pin, "start", "running"); return nil }))
 	var steers atomic.Int32
 	for _, n := range []*node{h, c} {
 		in, writes := io.Pipe()

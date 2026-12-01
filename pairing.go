@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 )
@@ -68,14 +69,16 @@ func certificateProof(key, nonce, pin string) string {
 }
 
 func (n *node) servePairProof(w http.ResponseWriter, r *http.Request) {
+	// One anonymous challenge per socket, including malformed requests.
+	w.Header().Set("Connection", "close")
 	var q pairChallenge
-	if !incoming(w, r, &q) {
+	if !incomingLimit(w, r, &q, 1024) {
 		return
 	}
 	d, _ := n.view()
 	i, ok := d.Invites[q.Invite]
-	if !d.Host.Enabled || !ok || !validKey(q.Invite) || !validKey(q.Nonce) || !validKey(i.ProofKey) || !time.Now().Before(i.Expires) {
-		http.Error(w, "配对码无效或已过期", 403)
+	if !ok || !validKey(q.Nonce) || !d.validInvite(q.Invite) {
+		denyLAN(w, r, http.StatusForbidden)
 		return
 	}
 	n.hostMu.Lock()
@@ -86,6 +89,110 @@ func (n *node) servePairProof(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response(w, fields{"proof": certificateProof(i.ProofKey, q.Nonce, lan.pin)})
+}
+
+func (d *db) validInvite(id string) bool {
+	i, ok := d.Invites[id]
+	return d.Host.Enabled && ok && validKey(i.ProofKey) && time.Now().Before(i.Expires)
+}
+
+func (d *db) canEnroll(invite, device string) bool {
+	i := d.Invites[invite]
+	allowed, known := d.Peers[device]
+	return d.validInvite(invite) && (i.Paired == "" || i.Paired == device) && (!known || allowed)
+}
+
+func (n *node) enroll(w http.ResponseWriter, r *http.Request, c *lanConn, invite string) {
+	w.Header().Set("Connection", "close")
+	d, _ := n.view()
+	if !d.validInvite(invite) {
+		denyLAN(w, r, http.StatusForbidden)
+		return
+	}
+	var p struct {
+		DeviceToken string `json:"deviceToken"`
+	}
+	if !incomingLimit(w, r, &p, 1024) {
+		return
+	}
+	device := digest(p.DeviceToken)
+	if !validKey(p.DeviceToken) || !d.canEnroll(invite, device) {
+		denyLAN(w, r, http.StatusForbidden)
+		return
+	}
+	if d.Invites[invite].Paired != device {
+		err := n.update(func(d *db) error {
+			if !d.canEnroll(invite, device) {
+				return errAccess
+			}
+			d.Peers[device] = true
+			if d.PeerAddresses == nil {
+				d.PeerAddresses = map[string]string{}
+			}
+			d.PeerAddresses[device] = c.ip.String()
+			i := d.Invites[invite]
+			i.Paired = device
+			d.Invites[invite] = i
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, errAccess) {
+				denyLAN(w, r, http.StatusForbidden)
+			} else {
+				http.Error(w, "保存配对失败", 500)
+			}
+			return
+		}
+	}
+	if !c.authorize(n, device) {
+		denyLAN(w, r, http.StatusForbidden)
+		return
+	}
+	response(w, fields{"paired": true})
+}
+
+// Only the locally bound dispatcher can call this method via host.
+func (n *node) managePeers(d db, a args) (any, error) {
+	if a.ListPeers {
+		ids := make([]string, 0, len(d.Peers))
+		for id := range d.Peers {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		peers := make([]fields, 0, len(ids))
+		for _, id := range ids {
+			peers = append(peers, fields{"peerId": id, "allowed": d.Peers[id], "pairedFrom": d.PeerAddresses[id]})
+		}
+		result := fields{"peers": peers, "sharing": d.Host.Enabled, "allowFrom": d.Host.AllowFrom}
+		if n.lan != nil {
+			result["counters"] = n.lan.guard.counters()
+		}
+		return result, nil
+	}
+	id := a.RevokePeerID
+	allowed, exists := d.Peers[id]
+	if !validKey(id) || !exists {
+		return nil, errors.New("未知设备 ID，请先列出已配对设备")
+	}
+	if allowed {
+		err := n.update(func(d *db) error {
+			d.Peers[id] = false
+			delete(d.FilePeers, id)
+			for k, i := range d.Invites {
+				if i.Paired == id {
+					delete(d.Invites, k)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if n.lan != nil {
+		n.lan.guard.enforce(d.Host.AllowFrom, id)
+	}
+	return fields{"revoked": true, "peerId": id}, nil
 }
 
 func resolvePairCode(ctx context.Context, code string) (link, error) {
@@ -106,7 +213,7 @@ func resolvePairCode(ctx context.Context, code string) (link, error) {
 	// This request carries only a public lookup and fresh challenge. Authenticate
 	// the observed certificate below before sending any credential with pinned().
 	tr := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}, MaxResponseHeaderBytes: 16 << 10}
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}, MaxResponseHeaderBytes: 16 << 10, DisableCompression: true}
 	defer tr.CloseIdleConnections()
 	c := &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := c.Do(req)

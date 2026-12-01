@@ -54,7 +54,8 @@ jobs:
           ref: ${{ inputs.source_sha }}
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache: false
       - uses: actions/setup-python@v5
         with:
@@ -69,6 +70,7 @@ jobs:
           [[ "$(go env GOARCH)" == "$ARCH" ]]
           mkdir -p dist
           go build -trimpath -ldflags="-s -w" -o "dist/$FILE" .
+          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -mode=binary "dist/$FILE"
           python scripts/smoke.py "dist/$FILE"
       - uses: actions/upload-artifact@v4
         with:

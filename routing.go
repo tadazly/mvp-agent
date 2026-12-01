@@ -14,26 +14,32 @@ import (
 )
 
 type args struct {
-	Listen         string   `json:"listen,omitempty"`
-	Workspace      string   `json:"workspace,omitempty"`
-	Stop           bool     `json:"stop,omitempty"`
-	Code           string   `json:"code,omitempty"`
-	Task           string   `json:"taskId,omitempty"`
-	Text           string   `json:"text,omitempty"`
-	Key            string   `json:"requestId,omitempty"`
-	To             string   `json:"to,omitempty"`
-	State          string   `json:"state,omitempty"`
-	Source         string   `json:"sourceThreadId,omitempty"`
-	Query          string   `json:"query,omitempty"`
-	Cursor         string   `json:"cursor,omitempty"`
-	Mode           string   `json:"mode,omitempty"`
-	Turn           string   `json:"expectedTurnId,omitempty"`
-	Resume         bool     `json:"resume,omitempty"`
-	OriginRevision int      `json:"originRevision,omitempty"`
-	Files          []string `json:"files,omitempty"`
-	AttachmentIDs  []string `json:"attachmentIds,omitempty"`
+	Listen         string    `json:"listen,omitempty"`
+	Workspace      string    `json:"workspace,omitempty"`
+	Stop           bool      `json:"stop,omitempty"`
+	AllowFrom      *[]string `json:"allowFrom,omitempty"`
+	ListPeers      bool      `json:"listPeers,omitempty"`
+	RevokePeerID   string    `json:"revokePeerId,omitempty"`
+	Code           string    `json:"code,omitempty"`
+	HostID         string    `json:"hostId,omitempty"`
+	Name           string    `json:"name,omitempty"`
+	Task           string    `json:"taskId,omitempty"`
+	Text           string    `json:"text,omitempty"`
+	Key            string    `json:"requestId,omitempty"`
+	To             string    `json:"to,omitempty"`
+	State          string    `json:"state,omitempty"`
+	Source         string    `json:"sourceThreadId,omitempty"`
+	Query          string    `json:"query,omitempty"`
+	Cursor         string    `json:"cursor,omitempty"`
+	Mode           string    `json:"mode,omitempty"`
+	Turn           string    `json:"expectedTurnId,omitempty"`
+	Resume         bool      `json:"resume,omitempty"`
+	OriginRevision int       `json:"originRevision,omitempty"`
+	Files          []string  `json:"files,omitempty"`
+	AttachmentIDs  []string  `json:"attachmentIds,omitempty"`
 	fileStage      bool
 	fileSteer      bool
+	resolvedHost   string // Chosen before taking attachment snapshots.
 }
 
 type node struct {
@@ -97,6 +103,12 @@ func newTask(id, origin, goal, state string) task {
 	return task{ID: id, Origin: origin, Goal: goal, State: state, Last: goal, Updated: time.Now().UTC()}
 }
 
+func newOriginTask(id, origin, hostID, goal, state string) task {
+	t := newTask(id, origin, goal, state)
+	t.HostID = hostID
+	return t
+}
+
 // Persist a worker lifecycle transition on both devices without waking the origin chat.
 func (d *db) reportWorkerState(t *assignment, state, text string, now time.Time) {
 	t.Task.State, t.Task.Last, t.Task.Updated = state, text, now
@@ -113,8 +125,13 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 	case "host":
 		return n.host(ctx, thread, a)
 	case "pair":
-		return n.pair(ctx, a.Code)
+		return n.pair(ctx, thread, a)
+	case "hosts":
+		return d.listHosts(thread), nil
 	case "send":
+		if a.Task != "" && a.HostID != "" {
+			return nil, errors.New("已有任务已绑定主机，请仅传 taskId；hostId 用于新委托")
+		}
 		if len(a.Files)+len(a.AttachmentIDs) > 0 {
 			return n.sendAttachments(ctx, thread, a)
 		}
@@ -293,8 +310,13 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 				return nil
 			}
 		}
-		if d.Link == nil {
-			return errors.New("此电脑尚未配对主机")
+		requested := a.HostID
+		if a.resolvedHost != "" {
+			requested = a.resolvedHost
+		}
+		h, err := d.originHost(thread, a.Task, requested)
+		if err != nil {
+			return err
 		}
 		if a.State != "" || (a.To != "" && a.To != "dispatcher" && !(len(files) > 0 && a.Task != "" && a.To == "worker" && a.Mode != "status_only")) ||
 			(a.Mode == "status_only" && (len(files) == 0 || a.Task == "")) {
@@ -306,7 +328,11 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 			if result == "" {
 				result = uuid()
 			}
-			d.Local[result] = newTask(result, thread, a.Text, "queued")
+			t := newOriginTask(result, thread, h.Link.Pin, a.Text, "queued")
+			d.Local[result] = t
+			if d.ChatHosts[thread] == "" && a.HostID == "" {
+				d.ChatHosts[thread] = t.HostID
+			}
 		} else {
 			t, ok := d.Local[result]
 			if !ok || t.Origin != thread {
@@ -339,6 +365,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 	d, _ := n.view()
 	response.AttachmentIDs = d.Receipts[digest(thread+"\x00"+a.Task+"\x00"+a.Key)].Files
 	if t, ok := d.Local[result]; ok && t.Origin == thread {
+		response.HostID = t.HostID
 		response.Notification = returnNotice
 	}
 	return response, nil
@@ -368,6 +395,12 @@ func (n *node) accept(peer string, m submission) error {
 		if m.New {
 			if ok {
 				return errors.New("taskId 已存在")
+			}
+			if local, exists := d.Local[m.Task]; exists {
+				h, known := d.Hosts[local.HostID]
+				if !known || digest(h.Link.Token) != peer || local.Origin != m.Origin {
+					return errAccess
+				}
 			}
 			t = assignment{Task: newTask(m.Task, m.Origin, m.Text, "accepted"), Peer: peer}
 			d.Tasks[m.Task] = t
@@ -409,15 +442,13 @@ func (n *node) receive(l link, e envelope) error {
 		return errors.New("无效的回报")
 	}
 	return n.update(func(d *db) error {
-		if d.Link == nil || *d.Link != l {
-			return errAccess
-		}
-		if d.Received[e.ID] {
-			return nil
-		}
 		t, ok := d.Local[e.Task]
-		if !ok {
+		if !ok || t.HostID != l.Pin || d.Hosts[l.Pin].Link != l {
 			return errAccess
+		}
+		key := receivedKey(l.Pin, e.ID)
+		if d.Received[key] {
+			return nil
 		}
 		if err := t.registerFiles(e.Files, false, false, true); err != nil {
 			return err
@@ -429,8 +460,9 @@ func (n *node) receive(l link, e envelope) error {
 			t.Sequence = e.Sequence
 		}
 		d.Local[t.ID] = t
-		d.Received[e.ID] = true
+		d.Received[key] = true
 		if e.Mode != "status_only" {
+			e.ID = uuid() // Remote event IDs are unique only within one host.
 			d.Pending = append(d.Pending, delivery{Event: e, Thread: t.Origin})
 		}
 		return nil

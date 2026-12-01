@@ -233,11 +233,13 @@ func (n *node) sendAttachments(ctx context.Context, caller string, a args) (any,
 	if isHost {
 		t = host.Task
 	} else {
-		if d.Link == nil || (a.Task != "" && t.Origin != caller) {
-			return nil, errAccess
+		h, err := d.originHost(caller, a.Task, a.HostID)
+		if err != nil {
+			return nil, err
 		}
-		if !d.HostFiles {
-			if err := n.checkFilePeer(ctx, *d.Link); err != nil {
+		a.resolvedHost = h.Link.Pin
+		if !h.Files {
+			if err := n.checkFilePeer(ctx, h.Link); err != nil {
 				return nil, err
 			}
 		}

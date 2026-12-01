@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -98,6 +99,7 @@ type hostConfig struct {
 	Workspace  string
 	Listen     string
 	Enabled    bool
+	AllowFrom  []netip.Prefix `json:",omitempty"`
 }
 
 type link struct {
@@ -108,6 +110,7 @@ type link struct {
 
 type task struct {
 	ID                  string         `json:"taskId"`
+	HostID              string         `json:"hostId,omitempty"`
 	Origin              string         `json:"originThreadId,omitempty"`
 	Worker              string         `json:"workerThreadId,omitempty"`
 	Goal                string         `json:"goal"`
@@ -196,24 +199,27 @@ type inviteRecord struct {
 	ProofKey string `json:",omitempty"`
 }
 type db struct {
-	Host       hostConfig
-	Link       *link
-	Invites    map[string]inviteRecord
-	Peers      map[string]bool
-	FilePeers  map[string]bool `json:",omitempty"`
-	HostFiles  bool            `json:",omitempty"`
-	Tasks      map[string]assignment
-	Local      map[string]task
-	Receipts   map[string]receipt
-	Controls   map[string]controlReceipt `json:",omitempty"`
-	FileSteers map[string]controlReceipt `json:",omitempty"`
-	Received   map[string]bool
-	Outbox     []submission
-	Pending    []delivery
+	Host          hostConfig
+	Hosts         map[string]pairedHost
+	ChatHosts     map[string]string
+	Link          *link `json:",omitempty"` // 0.4 state, consumed by openStore.
+	Invites       map[string]inviteRecord
+	Peers         map[string]bool
+	PeerAddresses map[string]string `json:",omitempty"`
+	FilePeers     map[string]bool   `json:",omitempty"`
+	HostFiles     bool              `json:",omitempty"`
+	Tasks         map[string]assignment
+	Local         map[string]task
+	Receipts      map[string]receipt
+	Controls      map[string]controlReceipt `json:",omitempty"`
+	FileSteers    map[string]controlReceipt `json:",omitempty"`
+	Received      map[string]bool
+	Outbox        []submission
+	Pending       []delivery
 }
 
 func emptyDB() db {
-	return db{Invites: map[string]inviteRecord{}, Peers: map[string]bool{}, Tasks: map[string]assignment{}, Local: map[string]task{}, Receipts: map[string]receipt{}, Received: map[string]bool{}}
+	return db{Hosts: map[string]pairedHost{}, ChatHosts: map[string]string{}, Invites: map[string]inviteRecord{}, Peers: map[string]bool{}, Tasks: map[string]assignment{}, Local: map[string]task{}, Receipts: map[string]receipt{}, Received: map[string]bool{}}
 }
 
 type store struct {
@@ -228,6 +234,9 @@ func openStore(dir string) (*store, error) {
 	err := readJSON(s.path, &s.data)
 	if errors.Is(err, os.ErrNotExist) {
 		err = nil
+	}
+	if err == nil && s.data.Link != nil {
+		s.data.migrateSingleHost()
 	}
 	return s, err
 }
