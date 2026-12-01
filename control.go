@@ -13,16 +13,20 @@ type controlRequest struct {
 }
 
 type controlResult struct {
-	Task         string `json:"taskId"`
-	Mode         string `json:"mode"`
-	Status       string `json:"deliveryStatus"`
-	Turn         string `json:"turnId,omitempty"`
-	Detail       string `json:"detail,omitempty"`
-	Notification string `json:"notification,omitempty"`
+	Task          string   `json:"taskId"`
+	Mode          string   `json:"mode"`
+	Status        string   `json:"deliveryStatus"`
+	Turn          string   `json:"turnId,omitempty"`
+	Detail        string   `json:"detail,omitempty"`
+	Notification  string   `json:"notification,omitempty"`
+	AttachmentIDs []string `json:"attachmentIds,omitempty"`
 }
 
 func (n *node) control(ctx context.Context, caller string, a args) (any, error) {
 	d, _ := n.view()
+	if _, reserved := d.FileSteers[digest(caller+"\x00"+a.Task+"\x00"+a.Key)]; reserved && !a.fileSteer {
+		return nil, errRequest
+	}
 	if t, ok := d.Tasks[a.Task]; ok && (caller == d.Host.Dispatcher || caller == t.Task.Worker) {
 		return n.hostControl(ctx, "", caller, a)
 	}
@@ -37,36 +41,23 @@ func (n *node) control(ctx context.Context, caller string, a args) (any, error) 
 	return result, err
 }
 
-// A live request is applied by the host now. It never enters an offline retry queue.
-func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (controlResult, error) {
-	result := controlResult{Task: a.Task, Mode: a.Mode}
-	if result.Mode == "" {
-		result.Mode = "queue"
-	}
-	if !validID(a.Task) || !validID(caller) || len(a.Key) == 0 || len(a.Key) > 160 || a.State != "" || a.Resume ||
-		(a.Turn != "" && !validID(a.Turn)) || (result.Mode != "queue" && result.Mode != "steer" && result.Mode != "interrupt") ||
-		(result.Mode == "interrupt" && len(a.Text) > 32*1024 || result.Mode != "interrupt" && !validText(a.Text)) {
-		return result, errors.New("工作控制需要有效的 taskId、requestId 和投递方式，引导或排队还需要正文")
-	}
-	n.controlMu.Lock()
-	defer n.controlMu.Unlock()
-	d, _ := n.view()
+func (d db) controlTarget(peer, caller string, a args) (from, to, thread string, err error) {
 	t, ok := d.Tasks[a.Task]
 	if !ok || !d.Host.Enabled {
-		return result, errAccess
+		return "", "", "", errAccess
 	}
-	from, to := "dispatcher", a.To
+	from, to = "dispatcher", a.To
 	switch {
 	case peer != "":
 		if !d.Peers[peer] || t.Peer != peer || t.Task.Origin != caller {
-			return result, errAccess
+			return "", "", "", errAccess
 		}
 		from = "origin"
 	case caller == d.Host.Dispatcher:
 	case caller == t.Task.Worker:
 		from = "worker"
 	default:
-		return result, errAccess
+		return "", "", "", errAccess
 	}
 	if to == "" {
 		to = "worker"
@@ -74,16 +65,38 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 			to = "dispatcher"
 		}
 	}
-	thread := t.Task.Worker
+	thread = t.Task.Worker
 	if to == "dispatcher" {
 		thread = d.Host.Dispatcher
 	}
 	if to != "worker" && to != "dispatcher" || to == from || from == "worker" && to != "dispatcher" {
-		return result, errAccess
+		return "", "", "", errAccess
 	}
 	if thread == "" {
-		return result, errors.New("任务尚未绑定工作会话")
+		return "", "", "", errors.New("任务尚未绑定工作会话")
 	}
+	return from, to, thread, nil
+}
+
+// A live request is applied by the host now. It never enters an offline retry queue.
+func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (controlResult, error) {
+	result := controlResult{Task: a.Task, Mode: a.Mode}
+	if result.Mode == "" {
+		result.Mode = "queue"
+	}
+	if !validID(a.Task) || !validID(caller) || len(a.Files) != 0 || len(a.AttachmentIDs) > maxSendFiles || !validFileIDs(a.AttachmentIDs) || (result.Mode == "interrupt" && len(a.AttachmentIDs) != 0) || len(a.Key) == 0 || len(a.Key) > 160 || a.State != "" || a.Resume ||
+		(a.Turn != "" && !validID(a.Turn)) || (result.Mode != "queue" && result.Mode != "steer" && result.Mode != "interrupt") ||
+		(result.Mode == "interrupt" && len(a.Text) > 32*1024 || result.Mode != "interrupt" && !validText(a.Text)) {
+		return result, errors.New("工作控制需要有效的 taskId、requestId 和投递方式，引导或排队还需要正文")
+	}
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
+	d, _ := n.view()
+	from, to, thread, err := d.controlTarget(peer, caller, a)
+	if err != nil {
+		return result, err
+	}
+	t := d.Tasks[a.Task]
 	key := digest(caller + "\x00" + a.Task + "\x00" + a.Key)
 	fp := signature(a)
 	if old, ok := d.Controls[key]; ok {
@@ -105,6 +118,10 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 		result.Status = "queued"
 		return result, nil
 	}
+	files, err := t.Task.selectFiles(a.AttachmentIDs, peer != "")
+	if err != nil {
+		return result, err
+	}
 	if result.Mode == "queue" {
 		err := n.update(func(s *db) error {
 			t := s.Tasks[a.Task]
@@ -120,8 +137,9 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 				s.reportWorkerState(&t, "running", "工作会话已收到新的工作指示。", time.Now().UTC())
 			}
 			s.Tasks[a.Task] = t
-			s.emit(t, from, to, a.Text, t.Task.State).ResumeWorker = resumeWorker
-			s.Receipts[key] = receipt{a.Task, fp}
+			p := s.emit(t, from, to, a.Text, t.Task.State)
+			p.ResumeWorker, p.Event.Files = resumeWorker, files
+			s.Receipts[key] = receipt{Task: a.Task, Fingerprint: fp}
 			return nil
 		})
 		result.Status = "queued"
@@ -165,6 +183,7 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 	}
 	if result.Mode == "steer" {
 		e := envelope{ID: uuid(), Task: a.Task, From: from, To: to, Text: a.Text, State: t.Task.State, Mode: "steer", SentAt: time.Now().UTC()}
+		e.Files = n.localFileRefs(a.Task, files)
 		var reply struct {
 			Turn string `json:"turnId"`
 		}
@@ -205,7 +224,7 @@ func (d *db) rememberControl(key, fp string, r controlResult) {
 		d.Controls = map[string]controlReceipt{}
 	}
 	d.Controls[key] = controlReceipt{fp, r.Turn, r.Status, r.Detail}
-	d.Receipts[key] = receipt{r.Task, fp}
+	d.Receipts[key] = receipt{Task: r.Task, Fingerprint: fp}
 }
 
 func (d *db) pauseWorker(t assignment) {

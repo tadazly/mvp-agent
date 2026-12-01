@@ -12,7 +12,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -23,7 +22,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -97,32 +95,6 @@ func certFor(dir string) (tls.Certificate, string, error) {
 	}
 	sum := sha256.Sum256(cert.Certificate[0])
 	return cert, hex.EncodeToString(sum[:]), nil
-}
-func encodeCode(l link) string {
-	b, _ := json.Marshal(l)
-	return "mvp1." + base64.RawURLEncoding.EncodeToString(b)
-}
-func parseCode(code string) (link, error) {
-	var l link
-	if !strings.HasPrefix(code, "mvp1.") || len(code) > 2048 {
-		return l, errors.New("无效的配对码")
-	}
-	b, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(code, "mvp1."))
-	if err != nil {
-		return l, err
-	}
-	if err = decodeOne(bytes.NewReader(b), &l); err != nil {
-		return l, err
-	}
-	u, err := url.Parse(l.URL)
-	if err != nil || u.User != nil || u.Scheme != "https" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || !validKey(l.Pin) || !validKey(l.Token) {
-		return l, errors.New("无效的配对地址或密钥")
-	}
-	addr, err := netip.ParseAddrPort(u.Host)
-	if err != nil || !lanIP(addr.Addr()) || addr.Port() == 0 {
-		return l, errors.New("配对地址须为局域网 IP:端口")
-	}
-	return l, nil
 }
 func pinned(l link) *http.Client {
 	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 20 * time.Second}).DialContext,
@@ -251,7 +223,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 			return nil, errors.New("更换监听地址前先停止共享")
 		}
 	}
-	token := secret()
+	code, token, proofKey := newPairCode(n.lan.address)
 	expires := time.Now().UTC().Add(10 * time.Minute)
 	err = n.update(func(d *db) error {
 		d.Host = hostConfig{Dispatcher: thread, Workspace: dir, Listen: n.lan.address, Enabled: true}
@@ -265,7 +237,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 				delete(d.Invites, k)
 			}
 		}
-		d.Invites[digest(token)] = inviteRecord{Expires: expires}
+		d.Invites[digest(token)] = inviteRecord{Expires: expires, ProofKey: proofKey}
 		return nil
 	})
 	if err != nil {
@@ -275,12 +247,12 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 		}
 		return nil, err
 	}
-	return fields{"dispatcherThreadId": thread, "listen": n.lan.address, "workspace": dir, "expires": expires, "code": encodeCode(link{"https://" + n.lan.address, n.lan.pin, token}), "notification": "配对码已签发。将它交给用户并结束当前回复，后续委托会自动唤醒主调度。"}, nil
+	return fields{"dispatcherThreadId": thread, "listen": n.lan.address, "workspace": dir, "expires": expires, "code": code}, nil
 }
 func (n *node) pair(ctx context.Context, code string) (any, error) {
 	n.pairMu.Lock()
 	defer n.pairMu.Unlock()
-	offered, err := parseCode(code)
+	offered, err := resolvePairCode(ctx, code)
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +281,10 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "LAN only", 403)
 		return
 	}
+	if r.Method == "POST" && r.URL.Path == "/v2/pair/proof" {
+		n.servePairProof(w, r)
+		return
+	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	d, _ := n.view()
 	if !ok || !validKey(token) || !d.Host.Enabled {
@@ -326,7 +302,7 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		err := n.update(func(d *db) error {
 			i, ok := d.Invites[peer]
 			device := digest(p.DeviceToken)
-			if !d.Host.Enabled || !ok || time.Now().After(i.Expires) || !validKey(p.DeviceToken) || i.Paired != "" && i.Paired != device {
+			if !d.Host.Enabled || !ok || !validKey(i.ProofKey) || time.Now().After(i.Expires) || !validKey(p.DeviceToken) || i.Paired != "" && i.Paired != device {
 				return errAccess
 			}
 			d.Peers[device] = true
@@ -346,6 +322,25 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.Method == "POST" && r.URL.Path == "/v1/files":
+		if err := n.noteFilePeer(peer); err != nil {
+			http.Error(w, "附件协议不可用", 403)
+			return
+		}
+		response(w, fields{"version": 1})
+	case r.Method == "POST" && r.URL.Path == "/v1/files/turn":
+		var request controlRequest
+		if !incoming(w, r, &request) {
+			return
+		}
+		result, err := n.fileTurn(r.Context(), peer, request.Origin, request.Args)
+		if err != nil {
+			http.Error(w, err.Error(), 403)
+			return
+		}
+		response(w, result)
+	case strings.HasPrefix(r.URL.Path, "/v1/files/"):
+		n.serveFile(w, r, peer)
 	case r.Method == "POST" && r.URL.Path == "/v1/control":
 		var request controlRequest
 		if !incoming(w, r, &request) {
@@ -384,6 +379,13 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		}
 		response(w, fields{"ok": true})
 	case r.Method == "GET" && r.URL.Path == "/v1/events":
+		if r.Header.Get(fileProtocol) == "1" {
+			if err := n.noteFilePeer(peer); err != nil {
+				http.Error(w, "附件协议不可用", 403)
+				return
+			}
+			w.Header().Set(fileProtocol, "1")
+		}
 		n.stream(w, r, peer)
 	default:
 		http.NotFound(w, r)
@@ -419,6 +421,9 @@ func (n *node) stream(w http.ResponseWriter, r *http.Request, peer string) {
 		alive := map[string]bool{}
 		for _, p := range d.Pending {
 			if p.Peer != peer {
+				continue
+			}
+			if len(p.Event.Files) > 0 && r.Header.Get(fileProtocol) != "1" {
 				continue
 			}
 			if p.Event.Mode == "status_only" && r.Header.Get("Mvp-Agent-Status-Only") != "1" {
@@ -462,6 +467,7 @@ func (n *node) subscribe(ctx context.Context, l link) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+l.Token)
 	req.Header.Set("Mvp-Agent-Status-Only", "1")
+	req.Header.Set(fileProtocol, "1")
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

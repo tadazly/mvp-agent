@@ -21,6 +21,10 @@ type toolDef struct {
 func tool(name, desc string, props map[string]string, required ...string) toolDef {
 	p := fields{}
 	for k, v := range props {
+		if k == "files" || k == "attachmentIds" {
+			p[k] = fields{"type": "array", "items": fields{"type": "string"}, "maxItems": maxSendFiles, "description": v}
+			continue
+		}
 		typ := "string"
 		if k == "stop" || k == "resume" {
 			typ = "boolean"
@@ -47,6 +51,8 @@ var operations = []toolDef{
 		"expectedTurnId": "可选，将 steer 或 interrupt 限定到这个回合。",
 		"state":          "调度回报给 origin 时可设 accepted、running、needs_input、paused、done、failed。",
 		"originRevision": "委托方发过补充时，调度按 status.originUpdates 核对要求后，提交 done 或 failed 时附最新 revision。",
+		"files":          "要发送的本地普通文件，使用当前聊天工作目录中的绝对或相对路径。后台传输收件。",
+		"attachmentIds":  "转交本任务已校验的附件时传这些 ID，可从 status.attachments 或入站消息取得。",
 	}, "requestId"),
 	tool("status", "读取最近回报。调度可查看 workerReport，委托聊天仅可见自己的任务。", map[string]string{"taskId": "可选，指定一个任务。", "resume": "用户希望恢复本聊天此任务的推送时传 true，并指定 taskId。缺省只读。"}),
 	tool("history", "在主调度已授权的项目中按名称查询历史会话。", map[string]string{"workspace": "可选，所查子项目的绝对路径。", "query": "可选，聊天标题中的文字。", "cursor": "下一页游标。"}),
@@ -136,7 +142,7 @@ func mcp(dir string, in io.Reader, out io.Writer) error {
 		case "ping":
 			reply["result"] = fields{}
 		case "tools/call":
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 			v, err := mcpTool(ctx, dir, r.Params)
 			cancel()
 			var output string

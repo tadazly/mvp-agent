@@ -14,34 +14,40 @@ import (
 )
 
 type args struct {
-	Listen         string `json:"listen,omitempty"`
-	Workspace      string `json:"workspace,omitempty"`
-	Stop           bool   `json:"stop,omitempty"`
-	Code           string `json:"code,omitempty"`
-	Task           string `json:"taskId,omitempty"`
-	Text           string `json:"text,omitempty"`
-	Key            string `json:"requestId,omitempty"`
-	To             string `json:"to,omitempty"`
-	State          string `json:"state,omitempty"`
-	Source         string `json:"sourceThreadId,omitempty"`
-	Query          string `json:"query,omitempty"`
-	Cursor         string `json:"cursor,omitempty"`
-	Mode           string `json:"mode,omitempty"`
-	Turn           string `json:"expectedTurnId,omitempty"`
-	Resume         bool   `json:"resume,omitempty"`
-	OriginRevision int    `json:"originRevision,omitempty"`
+	Listen         string   `json:"listen,omitempty"`
+	Workspace      string   `json:"workspace,omitempty"`
+	Stop           bool     `json:"stop,omitempty"`
+	Code           string   `json:"code,omitempty"`
+	Task           string   `json:"taskId,omitempty"`
+	Text           string   `json:"text,omitempty"`
+	Key            string   `json:"requestId,omitempty"`
+	To             string   `json:"to,omitempty"`
+	State          string   `json:"state,omitempty"`
+	Source         string   `json:"sourceThreadId,omitempty"`
+	Query          string   `json:"query,omitempty"`
+	Cursor         string   `json:"cursor,omitempty"`
+	Mode           string   `json:"mode,omitempty"`
+	Turn           string   `json:"expectedTurnId,omitempty"`
+	Resume         bool     `json:"resume,omitempty"`
+	OriginRevision int      `json:"originRevision,omitempty"`
+	Files          []string `json:"files,omitempty"`
+	AttachmentIDs  []string `json:"attachmentIds,omitempty"`
+	fileStage      bool
+	fileSteer      bool
 }
 
 type node struct {
 	*store
-	dir       string
-	runtime   codexClient
-	workMu    sync.Mutex
-	hostMu    sync.Mutex
-	pairMu    sync.Mutex
-	controlMu sync.Mutex
-	rollouts  map[string]rolloutCursor // Owned by the local delivery loop.
-	lan       *lanServer
+	dir          string
+	runtime      codexClient
+	workMu       sync.Mutex
+	hostMu       sync.Mutex
+	pairMu       sync.Mutex
+	controlMu    sync.Mutex
+	rollouts     map[string]rolloutCursor // Owned by the local delivery loop.
+	lan          *lanServer
+	fileLocks    [64]sync.Mutex
+	fileProgress sync.Map
 }
 
 func validID(id string) bool {
@@ -81,7 +87,7 @@ func (d *db) emitMode(t assignment, from, to, text, state, mode string) *deliver
 		dest.Event = e
 		// Only the latest silent snapshot needs to cross an offline link.
 		d.Pending = slices.DeleteFunc(d.Pending, func(p delivery) bool {
-			return p.Peer == t.Peer && p.Event.Task == e.Task && p.Event.To == to && p.Event.Mode == "status_only"
+			return p.Peer == t.Peer && p.Event.Task == e.Task && p.Event.To == to && p.Event.Mode == "status_only" && len(p.Event.Files) == 0
 		})
 	}
 	d.Pending = append(d.Pending, dest)
@@ -109,6 +115,9 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 	case "pair":
 		return n.pair(ctx, a.Code)
 	case "send":
+		if len(a.Files)+len(a.AttachmentIDs) > 0 {
+			return n.sendAttachments(ctx, thread, a)
+		}
 		if a.Mode == "steer" || a.Mode == "interrupt" || a.To == "worker" {
 			return n.control(ctx, thread, a)
 		}
@@ -136,11 +145,11 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 			if !ok {
 				return nil, errAccess
 			}
-			return t, nil
+			return n.fileStatus(t), nil
 		}
 		out := make([]task, 0, len(matches))
 		for _, t := range matches {
-			out = append(out, t)
+			out = append(out, n.fileStatus(t))
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
 		return out, nil
@@ -161,6 +170,10 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 }
 
 func (n *node) send(thread string, a args) (any, error) {
+	return n.sendPrepared(thread, a, a.Task, nil)
+}
+
+func (n *node) sendPrepared(thread string, a args, target string, files []fileRef) (any, error) {
 	if a.State == "done" || a.State == "failed" {
 		n.controlMu.Lock()
 		defer n.controlMu.Unlock()
@@ -178,6 +191,9 @@ func (n *node) send(thread string, a args) (any, error) {
 	err := n.update(func(d *db) error {
 		key := digest(thread + "\x00" + a.Task + "\x00" + a.Key)
 		fp := signature(a)
+		if _, reserved := d.FileSteers[key]; reserved {
+			return errRequest
+		}
 		// Earlier snapshots scoped keys to the entire caller conversation.
 		if old, ok := d.Receipts[digest(thread+"\x00"+a.Key)]; ok && (old.Fingerprint == fp || a.Task == "") {
 			if old.Fingerprint != fp {
@@ -197,6 +213,15 @@ func (n *node) send(thread string, a args) (any, error) {
 			if parent, ok := d.Tasks[a.Task]; ok && (thread == d.Host.Dispatcher || thread == parent.Task.Worker) {
 				if !d.Host.Enabled {
 					return errors.New("主调度已停止共享")
+				}
+				if a.fileStage {
+					result = a.Task
+					if err := parent.Task.registerFiles(files, false, true, false); err != nil {
+						return err
+					}
+					d.Tasks[a.Task] = parent
+					d.Receipts[key] = receipt{result, fp, fileIDs(files)}
+					return nil
 				}
 				from, to := "dispatcher", a.To
 				if thread == parent.Task.Worker {
@@ -223,9 +248,15 @@ func (n *node) send(thread string, a args) (any, error) {
 				if a.Mode == "status_only" && to == "worker" {
 					return errors.New("工作指示需要选择 queue 或 steer")
 				}
+				if len(files) > 0 && to == "origin" && !d.FilePeers[parent.Peer] {
+					return errors.New("委托端尚未声明支持附件，请更新并连接两端插件")
+				}
+				if err := parent.Task.registerFiles(files, false, true, to == "origin"); err != nil {
+					return err
+				}
 				now := time.Now().UTC()
 				if from == "worker" {
-					parent.Task.WorkerReport = &report{Text: a.Text, Updated: now}
+					parent.Task.WorkerReport = &report{Text: a.Text, Updated: now, AttachmentIDs: fileIDs(files)}
 					parent.Task.Updated = now
 				}
 				if to == "origin" {
@@ -254,22 +285,27 @@ func (n *node) send(thread string, a args) (any, error) {
 				}
 				d.Tasks[a.Task] = parent
 				if from != "worker" || a.Mode != "status_only" {
-					d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode).ResumeWorker = resumeWorker
+					p := d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode)
+					p.ResumeWorker, p.Event.Files = resumeWorker, files
 				}
 				result = a.Task
-				d.Receipts[key] = receipt{result, fp}
+				d.Receipts[key] = receipt{result, fp, fileIDs(files)}
 				return nil
 			}
 		}
 		if d.Link == nil {
 			return errors.New("此电脑尚未配对主机")
 		}
-		if a.To != "" && a.To != "dispatcher" || a.State != "" || a.Mode == "status_only" {
+		if a.State != "" || (a.To != "" && a.To != "dispatcher" && !(len(files) > 0 && a.Task != "" && a.To == "worker" && a.Mode != "status_only")) ||
+			(a.Mode == "status_only" && (len(files) == 0 || a.Task == "")) {
 			return errAccess
 		}
 		result = a.Task
 		if result == "" {
-			result = uuid()
+			result = target
+			if result == "" {
+				result = uuid()
+			}
 			d.Local[result] = newTask(result, thread, a.Text, "queued")
 		} else {
 			t, ok := d.Local[result]
@@ -279,8 +315,17 @@ func (n *node) send(thread string, a args) (any, error) {
 			t.NotificationsPaused = false
 			d.Local[result] = t
 		}
-		d.Outbox = append(d.Outbox, submission{ID: uuid(), Task: result, Origin: thread, Text: a.Text, New: a.Task == ""})
-		d.Receipts[key] = receipt{result, fp}
+		t := d.Local[result]
+		if err := t.registerFiles(files, true, true, false); err != nil {
+			return err
+		}
+		d.Local[result] = t
+		dest := ""
+		if a.To == "worker" {
+			dest = a.To
+		}
+		d.Outbox = append(d.Outbox, submission{ID: uuid(), Task: result, Origin: thread, Text: a.Text, New: a.Task == "", Files: files, Silent: a.Mode == "status_only", To: dest})
+		d.Receipts[key] = receipt{result, fp, fileIDs(files)}
 		return nil
 	})
 	if err != nil {
@@ -292,6 +337,7 @@ func (n *node) send(thread string, a args) (any, error) {
 	}
 	response := controlResult{Task: result, Mode: mode, Status: status}
 	d, _ := n.view()
+	response.AttachmentIDs = d.Receipts[digest(thread+"\x00"+a.Task+"\x00"+a.Key)].Files
 	if t, ok := d.Local[result]; ok && t.Origin == thread {
 		response.Notification = returnNotice
 	}
@@ -300,8 +346,11 @@ func (n *node) send(thread string, a args) (any, error) {
 
 // Only the issuer of the paired credential can address its own recorded origin.
 func (n *node) accept(peer string, m submission) error {
-	if !validID(m.ID) || !validID(m.Task) || !validID(m.Origin) || !validText(m.Text) {
+	if !validID(m.ID) || !validID(m.Task) || strings.ToLower(m.Task) != m.Task || !validID(m.Origin) || !validText(m.Text) {
 		return errors.New("无效的委托消息")
+	}
+	if (m.Silent || m.To != "") && (m.New || len(m.Files) == 0) || m.To != "" && (m.To != "worker" || m.Silent) {
+		return errAccess
 	}
 	return n.update(func(d *db) error {
 		if !d.Host.Enabled || !d.Peers[peer] {
@@ -324,12 +373,31 @@ func (n *node) accept(peer string, m submission) error {
 			d.Tasks[m.Task] = t
 		} else if !ok || t.Peer != peer || t.Task.Origin != m.Origin {
 			return errAccess
-		} else {
+		} else if !m.Silent {
 			t.Task.addOriginUpdate(m.Text, "queued")
-			d.Tasks[m.Task] = t
 		}
-		d.emit(t, "origin", "dispatcher", m.Text, t.Task.State)
-		d.Receipts[key] = receipt{m.Task, fp}
+		if err := t.Task.registerFiles(m.Files, true, false, false); err != nil {
+			return err
+		}
+		if !m.Silent {
+			to := "dispatcher"
+			if m.To == "worker" {
+				if t.Task.Worker == "" {
+					return errors.New("任务尚未绑定工作会话")
+				}
+				to = m.To
+			}
+			p := d.emit(t, "origin", to, m.Text, t.Task.State)
+			p.Event.Files = m.Files
+			if to == "worker" {
+				p.ResumeWorker, t.WorkerPaused = t.WorkerPaused, false
+				if t.Task.State == "paused" {
+					d.reportWorkerState(&t, "running", "工作会话已收到新的工作指示。", time.Now().UTC())
+				}
+			}
+		}
+		d.Tasks[m.Task] = t
+		d.Receipts[key] = receipt{Task: m.Task, Fingerprint: fp}
 		return nil
 	})
 }
@@ -351,13 +419,16 @@ func (n *node) receive(l link, e envelope) error {
 		if !ok {
 			return errAccess
 		}
+		if err := t.registerFiles(e.Files, false, false, true); err != nil {
+			return err
+		}
 		if e.Sequence >= t.Sequence {
 			t.State = e.State
 			t.Last = e.Text
 			t.Updated = time.Now().UTC()
 			t.Sequence = e.Sequence
-			d.Local[t.ID] = t
 		}
+		d.Local[t.ID] = t
 		d.Received[e.ID] = true
 		if e.Mode != "status_only" {
 			d.Pending = append(d.Pending, delivery{Event: e, Thread: t.Origin})
@@ -392,6 +463,10 @@ func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, e
 	}
 	if t.Task.Worker != "" {
 		return fields{"taskId": a.Task, "workerThreadId": t.Task.Worker, "notification": workNotice}, nil
+	}
+	inputs := t.Task.originFiles()
+	if !t.Task.filesReady(inputs) {
+		return nil, errors.New("委托附件仍在接收，校验完成后再创建工作会话")
 	}
 	if a.Source != "" {
 		if !validID(a.Source) || a.Source == dispatcher {
@@ -428,7 +503,7 @@ func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, e
 		t.Task.Worker = worker
 		d.reportWorkerState(&t, "running", "任务已派给独立工作会话。", time.Now().UTC())
 		d.Tasks[a.Task] = t
-		d.emit(t, "dispatcher", "worker", text, t.Task.State)
+		d.emit(t, "dispatcher", "worker", text, t.Task.State).Event.Files = inputs
 		return nil
 	})
 	if err != nil {

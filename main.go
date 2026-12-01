@@ -103,7 +103,7 @@ func run(argv []string) error {
 	if err = decodeOne(r, &a); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), a.callTimeout())
 	defer cancel()
 	result, err := callNode(ctx, dir, argv[0], *thread, a)
 	if err != nil {

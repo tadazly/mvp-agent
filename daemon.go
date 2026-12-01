@@ -93,6 +93,9 @@ func (n *node) outgoing(ctx context.Context) {
 				if err == nil {
 					delete(retries, m.ID)
 				} else {
+					for _, f := range m.Files {
+						n.fileProgress.Store(m.Task+"/"+f.ID, transferProgress{detail: err.Error()})
+					}
 					retries[m.ID] = retries[m.ID].after(m.ID, err, time.Second)
 				}
 			}
@@ -237,6 +240,7 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 			p.Event.LatestOriginUpdate = &updates[len(updates)-1]
 		}
 	}
+	p.Event.Files = n.localFileRefs(p.Event.Task, p.Event.Files)
 	if err := n.runtime.enqueue(ctx, p); err != nil {
 		return false, err
 	}
@@ -334,6 +338,13 @@ func (d *db) deliveryHeads() []delivery {
 		key := destination{p.Thread, p.Event.Task}
 		if !seen[key] {
 			seen[key] = true
+			t := d.Tasks[p.Event.Task].Task
+			if p.Event.To == "origin" {
+				t = d.Local[p.Event.Task]
+			}
+			if !t.filesReady(p.Event.Files) {
+				continue
+			}
 			heads = append(heads, p)
 		}
 	}
@@ -372,7 +383,7 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			n.hostMu.Lock()
 			listening := n.lan != nil
 			n.hostMu.Unlock()
-			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening})
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2})
 		case r.Method == "POST" && r.URL.Path == "/quit":
 			response(w, fields{"stopping": true})
 			stop()
@@ -381,7 +392,7 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			if !incoming(w, r, &c) {
 				return
 			}
-			call, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+			call, cancel := context.WithTimeout(r.Context(), c.Args.callTimeout())
 			defer cancel()
 			result, err := n.invoke(call, c.Operation, c.Thread, c.Args)
 			if err != nil {
@@ -422,6 +433,9 @@ func runNode(dir string) error {
 		return err
 	}
 	n := &node{store: db, dir: dir}
+	if err := n.recoverSnapshots(); err != nil {
+		log.Printf("恢复附件暂存记录: %v", err)
+	}
 	defer n.runtime.close()
 	d, _ := n.view()
 	if d.Host.Enabled {
@@ -453,7 +467,7 @@ func runNode(dir string) error {
 	server := &http.Server{Handler: n.serveLocal(e.Token, cancel), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
-	loops := []func(context.Context){n.outgoing, n.events, n.deliveries, n.restoreListener}
+	loops := []func(context.Context){n.outgoing, n.events, n.deliveries, n.restoreListener, n.transferFiles}
 	joined := make(chan struct{}, len(loops))
 	for _, loop := range loops {
 		go func(f func(context.Context)) { defer func() { joined <- struct{}{} }(); f(ctx) }(loop)
@@ -559,6 +573,18 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 	e, err := ensureNode(ctx, dir)
 	if err != nil {
 		return nil, err
+	}
+	if op == "host" && !a.Stop || op == "pair" || len(a.Files)+len(a.AttachmentIDs) > 0 {
+		var health struct {
+			Version      string
+			PairProtocol int
+		}
+		if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
+			return nil, err
+		}
+		if health.PairProtocol != 2 {
+			return nil, fmt.Errorf("本机仍在运行旧版后台 %s。现有任务结束后运行 mvp-agent service stop，再重试即可加载已安装的新版", health.Version)
+		}
 	}
 	var result any
 	err = post(ctx, localHTTP, e.URL, "/call", e.Token, command{op, thread, a}, &result)

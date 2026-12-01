@@ -118,11 +118,13 @@ type task struct {
 	OriginUpdates       []originUpdate `json:"originUpdates,omitempty"`
 	NotificationsPaused bool           `json:"notificationsPaused,omitempty"`
 	Sequence            uint64         `json:"reportSequence,omitempty"`
+	Attachments         []attachment   `json:"attachments,omitempty"`
 }
 
 type report struct {
-	Text    string    `json:"text"`
-	Updated time.Time `json:"updatedAt"`
+	Text          string    `json:"text"`
+	Updated       time.Time `json:"updatedAt"`
+	AttachmentIDs []string  `json:"attachmentIds,omitempty"`
 }
 
 type originUpdate struct {
@@ -155,6 +157,7 @@ type envelope struct {
 	Sequence           uint64        `json:"sequence,omitempty"`
 	SentAt             time.Time     `json:"sentAt,omitzero"`
 	LatestOriginUpdate *originUpdate `json:"latestOriginUpdate,omitempty"`
+	Files              []fileRef     `json:"attachments,omitempty"`
 }
 
 type delivery struct {
@@ -167,14 +170,20 @@ type delivery struct {
 }
 
 type submission struct {
-	ID     string `json:"messageId"`
-	Task   string `json:"taskId"`
-	Origin string `json:"originThreadId"`
-	Text   string `json:"text"`
-	New    bool   `json:"newTask,omitempty"`
+	ID     string    `json:"messageId"`
+	Task   string    `json:"taskId"`
+	Origin string    `json:"originThreadId"`
+	Text   string    `json:"text"`
+	New    bool      `json:"newTask,omitempty"`
+	Files  []fileRef `json:"attachments,omitempty"`
+	Silent bool      `json:"silent,omitempty"`
+	To     string    `json:"to,omitempty"`
 }
 
-type receipt struct{ Task, Fingerprint string }
+type receipt struct {
+	Task, Fingerprint string
+	Files             []string `json:",omitempty"`
+}
 type controlReceipt struct {
 	Fingerprint string
 	Turn        string
@@ -182,21 +191,25 @@ type controlReceipt struct {
 	Detail      string `json:",omitempty"`
 }
 type inviteRecord struct {
-	Expires time.Time
-	Paired  string
+	Expires  time.Time
+	Paired   string
+	ProofKey string `json:",omitempty"`
 }
 type db struct {
-	Host     hostConfig
-	Link     *link
-	Invites  map[string]inviteRecord
-	Peers    map[string]bool
-	Tasks    map[string]assignment
-	Local    map[string]task
-	Receipts map[string]receipt
-	Controls map[string]controlReceipt `json:",omitempty"`
-	Received map[string]bool
-	Outbox   []submission
-	Pending  []delivery
+	Host       hostConfig
+	Link       *link
+	Invites    map[string]inviteRecord
+	Peers      map[string]bool
+	FilePeers  map[string]bool `json:",omitempty"`
+	HostFiles  bool            `json:",omitempty"`
+	Tasks      map[string]assignment
+	Local      map[string]task
+	Receipts   map[string]receipt
+	Controls   map[string]controlReceipt `json:",omitempty"`
+	FileSteers map[string]controlReceipt `json:",omitempty"`
+	Received   map[string]bool
+	Outbox     []submission
+	Pending    []delivery
 }
 
 func emptyDB() db {
