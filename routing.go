@@ -34,6 +34,8 @@ type args struct {
 	Mode           string    `json:"mode,omitempty"`
 	Turn           string    `json:"expectedTurnId,omitempty"`
 	Resume         bool      `json:"resume,omitempty"`
+	WaitSeconds    int       `json:"waitSeconds,omitempty"`
+	AfterSequence  *uint64   `json:"afterSequence,omitempty"`
 	OriginRevision int       `json:"originRevision,omitempty"`
 	Files          []string  `json:"files,omitempty"`
 	AttachmentIDs  []string  `json:"attachmentIds,omitempty"`
@@ -41,6 +43,8 @@ type args struct {
 	fileSteer      bool
 	resolvedHost   string // Chosen before taking attachment snapshots.
 }
+
+func (a args) steersOrigin() bool { return a.Mode == "steer" && a.To == "origin" }
 
 type node struct {
 	*store
@@ -54,6 +58,7 @@ type node struct {
 	lan          *lanServer
 	fileLocks    [64]sync.Mutex
 	fileProgress sync.Map
+	ownerRuntime codexClient
 }
 
 func validID(id string) bool {
@@ -69,7 +74,7 @@ func signature(v any) string  { b, _ := json.Marshal(v); return digest(string(b)
 var errAccess = errors.New("当前聊天无权访问此任务")
 var errRequest = errors.New("同一个 requestId 已用于不同内容")
 
-const returnNotice = "本次委托操作已保存。进展和结果由插件推回当前聊天，Codex 会在本轮结束后处理排队的回报。现在向用户确认提交并结束本轮。"
+const returnNotice = "本次委托操作已保存。进展和结果回到当前聊天；发送方选择实时引导、排队通知或仅更新状态。"
 
 const workNotice = "工作会话已绑定，将独立执行。结束本次派工回复，主调度即可处理队列中的其他委托与工作回报。"
 
@@ -112,6 +117,7 @@ func newOriginTask(id, origin, hostID, goal, state string) task {
 // Persist a worker lifecycle transition on both devices without waking the origin chat.
 func (d *db) reportWorkerState(t *assignment, state, text string, now time.Time) {
 	t.Task.State, t.Task.Last, t.Task.Updated = state, text, now
+	t.Task.ReportFiles = nil
 	t.Task.Sequence++
 	d.emitMode(*t, "dispatcher", "origin", text, state, "status_only")
 }
@@ -132,6 +138,15 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 		if a.Task != "" && a.HostID != "" {
 			return nil, errors.New("已有任务已绑定主机，请仅传 taskId；hostId 用于新委托")
 		}
+		if _, hosted := d.Tasks[a.Task]; hosted && thread == d.Host.Dispatcher && (a.To == "" || a.To == "origin") && a.Mode == "" {
+			// A retry of a request accepted by an older version keeps its receipt.
+			if _, prior := d.Receipts[digest(thread+"\x00"+a.Task+"\x00"+a.Key)]; !prior {
+				return nil, errors.New("请按本次用途明确选择 mode：steer、queue、status_only 或 interrupt")
+			}
+		}
+		if a.steersOrigin() {
+			return n.steerOrigin(ctx, thread, a)
+		}
 		if len(a.Files)+len(a.AttachmentIDs) > 0 {
 			return n.sendAttachments(ctx, thread, a)
 		}
@@ -140,6 +155,9 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 		}
 		return n.send(thread, a)
 	case "status":
+		if a.WaitSeconds != 0 || a.AfterSequence != nil {
+			return n.waitForReport(ctx, thread, a)
+		}
 		if a.Resume {
 			if err := n.resumeNotifications(thread, a.Task); err != nil {
 				return nil, err
@@ -195,7 +213,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 		n.controlMu.Lock()
 		defer n.controlMu.Unlock()
 	}
-	if a.Mode != "" && a.Mode != "queue" && a.Mode != "status_only" || a.Turn != "" {
+	if !a.steersOrigin() && (a.Mode != "" && a.Mode != "queue" && a.Mode != "status_only" || a.Turn != "") {
 		return nil, errors.New("此投递方式或 expectedTurnId 不适用于排队和状态更新")
 	}
 	if !validText(a.Text) || len(a.Key) == 0 || len(a.Key) > 160 {
@@ -225,6 +243,9 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 			}
 			result = old.Task
 			return nil
+		}
+		if a.steersOrigin() && (!d.Host.Enabled || thread != d.Host.Dispatcher || !d.Peers[d.Tasks[a.Task].Peer]) {
+			return errAccess
 		}
 		if a.Task != "" {
 			if parent, ok := d.Tasks[a.Task]; ok && (thread == d.Host.Dispatcher || thread == parent.Task.Worker) {
@@ -290,6 +311,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 						parent.Task.State = a.State
 					}
 					parent.Task.Last = a.Text
+					parent.Task.ReportFiles = fileIDs(files)
 					parent.Task.Updated = now
 					parent.Task.Sequence++
 				}
@@ -304,6 +326,10 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 				if from != "worker" || a.Mode != "status_only" {
 					p := d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode)
 					p.ResumeWorker, p.Event.Files = resumeWorker, files
+					if a.steersOrigin() {
+						p.ReturnKey, p.Event.ExpectedTurn = key, a.Turn
+						d.rememberControl(key, fp, controlResult{Task: a.Task, Status: "pending", Detail: "已保存，等待委托端投递回执"})
+					}
 				}
 				result = a.Task
 				d.Receipts[key] = receipt{result, fp, fileIDs(files)}
@@ -438,7 +464,8 @@ func (n *node) accept(peer string, m submission) error {
 // The peer never supplies a local destination thread. Resolve it from the
 // binding committed before the originating computer first sent the task.
 func (n *node) receive(l link, e envelope) error {
-	if !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !slices.Contains(states, e.State) || e.Mode != "" && e.Mode != "queue" && e.Mode != "status_only" {
+	if !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !slices.Contains(states, e.State) ||
+		(e.Mode != "" && e.Mode != "queue" && e.Mode != "status_only" && e.Mode != "steer") || (e.ExpectedTurn != "" && (e.Mode != "steer" || !validID(e.ExpectedTurn))) {
 		return errors.New("无效的回报")
 	}
 	return n.update(func(d *db) error {
@@ -456,14 +483,19 @@ func (n *node) receive(l link, e envelope) error {
 		if e.Sequence >= t.Sequence {
 			t.State = e.State
 			t.Last = e.Text
+			t.ReportFiles = fileIDs(e.Files)
 			t.Updated = time.Now().UTC()
 			t.Sequence = e.Sequence
 		}
 		d.Local[t.ID] = t
 		d.Received[key] = true
 		if e.Mode != "status_only" {
-			e.ID = uuid() // Remote event IDs are unique only within one host.
-			d.Pending = append(d.Pending, delivery{Event: e, Thread: t.Origin})
+			p := delivery{Event: e, Thread: t.Origin}
+			p.Event.ID = uuid() // Keep a single local ID across steer, reconciliation and queue.
+			if e.Mode == "steer" {
+				p.Steer = &originAttempt{RemoteID: e.ID}
+			}
+			d.Pending = append(d.Pending, p)
 		}
 		return nil
 	})

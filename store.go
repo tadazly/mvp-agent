@@ -121,6 +121,7 @@ type task struct {
 	OriginUpdates       []originUpdate `json:"originUpdates,omitempty"`
 	NotificationsPaused bool           `json:"notificationsPaused,omitempty"`
 	Sequence            uint64         `json:"reportSequence,omitempty"`
+	ReportFiles         []string       `json:"reportAttachmentIds,omitempty"`
 	Attachments         []attachment   `json:"attachments,omitempty"`
 }
 
@@ -157,6 +158,7 @@ type envelope struct {
 	Text               string        `json:"text"`
 	State              string        `json:"state,omitempty"`
 	Mode               string        `json:"mode,omitempty"`
+	ExpectedTurn       string        `json:"expectedTurnId,omitempty"`
 	Sequence           uint64        `json:"sequence,omitempty"`
 	SentAt             time.Time     `json:"sentAt,omitzero"`
 	LatestOriginUpdate *originUpdate `json:"latestOriginUpdate,omitempty"`
@@ -167,9 +169,11 @@ type delivery struct {
 	Event        envelope
 	Attempted    bool
 	Admitted     bool
-	ResumeWorker bool   `json:",omitempty"`
-	Thread       string // Set for a local Codex queue.
-	Peer         string // Set for a return to a paired computer.
+	ResumeWorker bool           `json:",omitempty"`
+	Thread       string         // Set for a local Codex queue.
+	Peer         string         // Set for a return to a paired computer.
+	ReturnKey    string         `json:",omitempty"` // Host receipt for a requested origin steer.
+	Steer        *originAttempt `json:",omitempty"` // Receiver's durable native attempt.
 }
 
 type submission struct {
@@ -214,6 +218,7 @@ type db struct {
 	Controls      map[string]controlReceipt `json:",omitempty"`
 	FileSteers    map[string]controlReceipt `json:",omitempty"`
 	Received      map[string]bool
+	OriginAcks    map[string]originAck `json:",omitempty"` // Unsent decisions keyed by host and remote event.
 	Outbox        []submission
 	Pending       []delivery
 }

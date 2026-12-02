@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 type fields = map[string]any
@@ -44,16 +47,21 @@ type rpcReply struct {
 	ID     int64           `json:"id"`
 	Result json.RawMessage `json:"result"`
 	Error  *struct {
+		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
 }
-type rpcFailure struct{ method, message string }
+type rpcFailure struct {
+	method, message string
+	code            int
+}
 
 func (e *rpcFailure) Error() string { return e.method + ": " + e.message }
 
 type wire struct {
 	cmd     *exec.Cmd
 	in      io.WriteCloser
+	socket  *websocket.Conn
 	writeMu sync.Mutex
 	mu      sync.Mutex
 	next    int64
@@ -64,13 +72,20 @@ type wire struct {
 func (w *wire) write(v any) error {
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
+	if w.socket != nil {
+		w.socket.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return w.socket.WriteJSON(v)
+	}
 	return json.NewEncoder(w.in).Encode(v)
 }
 func (w *wire) read(out io.Reader) {
-	defer close(w.done)
 	r := bufio.NewReader(out)
+	w.readMessages(func() ([]byte, error) { return r.ReadBytes('\n') })
+}
+func (w *wire) readMessages(next func() ([]byte, error)) {
+	defer close(w.done)
 	for {
-		line, err := r.ReadBytes('\n')
+		line, err := next()
 		if err != nil {
 			return
 		}
@@ -82,6 +97,11 @@ func (w *wire) read(out io.Reader) {
 			continue
 		}
 		if header.Method != "" {
+			if w.socket != nil {
+				// Interactive approvals on the shared runtime belong to the
+				// client running the conversation.
+				continue
+			}
 			// An unattended worker may not grant approvals on the user's behalf.
 			_ = w.write(fields{"id": header.ID, "error": fields{"code": -32601, "message": "此客户端无法交互审批，请通过调度会话联系委托方"}})
 			continue
@@ -112,7 +132,7 @@ func (w *wire) rpc(ctx context.Context, method string, params any, out any) erro
 	select {
 	case r := <-ch:
 		if r.Error != nil {
-			return &rpcFailure{method, r.Error.Message}
+			return &rpcFailure{method: method, message: r.Error.Message, code: r.Error.Code}
 		}
 		if out != nil {
 			return json.Unmarshal(r.Result, out)
@@ -128,6 +148,7 @@ func (w *wire) rpc(ctx context.Context, method string, params any, out any) erro
 type codexClient struct {
 	mu      sync.Mutex
 	current *wire
+	proxy   bool // Connect to the existing local Codex daemon that owns a turn.
 }
 
 func (c *codexClient) connect(ctx context.Context) (*wire, error) {
@@ -140,6 +161,61 @@ func (c *codexClient) connect(ctx context.Context) (*wire, error) {
 			return w, nil
 		}
 	}
+	var w *wire
+	var err error
+	if c.proxy {
+		w, err = connectOwnerSocket(ctx)
+	} else {
+		w, err = startStdio()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = w.rpc(ctx, "initialize", fields{"clientInfo": fields{"name": "mvp_agent", "version": version}, "capabilities": fields{"experimentalApi": true}}, nil); err == nil {
+		err = w.write(fields{"method": "initialized", "params": fields{}})
+	}
+	if err != nil {
+		w.close()
+		return nil, err
+	}
+	c.current = w
+	return w, nil
+}
+
+func connectOwnerSocket(ctx context.Context) (*wire, error) {
+	socket := os.Getenv("MVP_AGENT_CODEX_SOCKET")
+	if socket == "" {
+		home := os.Getenv("CODEX_HOME")
+		if home == "" {
+			user, err := os.UserHomeDir()
+			if err != nil {
+				return nil, err
+			}
+			home = filepath.Join(user, ".codex")
+		}
+		socket = filepath.Join(home, "app-server-control", "app-server-control.sock")
+	}
+	if !filepath.IsAbs(socket) || strings.HasPrefix(filepath.ToSlash(socket), "//") {
+		return nil, errors.New("Codex 控制套接字需要本机绝对路径")
+	}
+	// The Codex local socket carries WebSocket frames. Only dial that socket,
+	// including on Windows; never open a TCP connection or start another owner.
+	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	conn, _, err := dialer.DialContext(ctx, "ws://localhost/", nil)
+	if err != nil {
+		return nil, err
+	}
+	w := &wire{socket: conn, calls: map[int64]chan rpcReply{}, done: make(chan struct{})}
+	go func() {
+		defer conn.Close()
+		w.readMessages(func() ([]byte, error) { _, b, err := conn.ReadMessage(); return b, err })
+	}()
+	return w, nil
+}
+
+func startStdio() (*wire, error) {
 	path, err := codexBinary()
 	if err != nil {
 		return nil, err
@@ -161,27 +237,26 @@ func (c *codexClient) connect(ctx context.Context) (*wire, error) {
 	}
 	w := &wire{cmd: cmd, in: in, calls: map[int64]chan rpcReply{}, done: make(chan struct{})}
 	go func() { w.read(out); cmd.Wait() }()
-	if err = w.rpc(ctx, "initialize", fields{"clientInfo": fields{"name": "mvp_agent", "version": version}, "capabilities": fields{"experimentalApi": true}}, nil); err == nil {
-		err = w.write(fields{"method": "initialized", "params": fields{}})
-	}
-	if err != nil {
-		in.Close()
-		cmd.Process.Kill()
-		return nil, err
-	}
-	c.current = w
 	return w, nil
 }
+func (w *wire) close() {
+	if w.socket != nil {
+		w.socket.Close()
+		return
+	}
+	w.in.Close()
+	select {
+	case <-w.done:
+	case <-time.After(4 * time.Second):
+		w.cmd.Process.Kill()
+	}
+}
+
 func (c *codexClient) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if w := c.current; w != nil {
-		w.in.Close()
-		select {
-		case <-w.done:
-		case <-time.After(4 * time.Second):
-			w.cmd.Process.Kill()
-		}
+		w.close()
 	}
 }
 func (c *codexClient) call(ctx context.Context, method string, p fields, out any) error {
@@ -354,9 +429,23 @@ func (c *codexClient) queued(ctx context.Context, id, event string) (found bool,
 // Resolve the narrow crash window between a Codex enqueue and our disk commit.
 // Only user messages can acknowledge an event, never text quoted by an assistant.
 type turnItem struct {
-	Type     string
-	ClientID string `json:"clientId"`
-	Content  json.RawMessage
+	Type                 string
+	ClientID             string `json:"clientId"`
+	Content              json.RawMessage
+	Server, Tool, Status string
+	Arguments            json.RawMessage
+	Error                json.RawMessage
+}
+
+func (c *codexClient) steer(ctx context.Context, thread, turn string, e envelope) error {
+	var reply struct {
+		Turn string `json:"turnId"`
+	}
+	err := c.call(ctx, "turn/steer", fields{"threadId": thread, "expectedTurnId": turn, "clientUserMessageId": e.ID, "input": []fields{{"type": "text", "text": e.message()}}}, &reply)
+	if err == nil && reply.Turn != turn {
+		return errors.New("Codex 回执的回合不匹配")
+	}
+	return err
 }
 
 func (i turnItem) eventID() string {
@@ -384,6 +473,15 @@ type codexTurn struct {
 	Items       []turnItem
 }
 
+func (t codexTurn) containsEvent(id string) bool {
+	for _, item := range t.Items {
+		if item.Type == "userMessage" && (item.ClientID == id || item.eventID() == id) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *codexClient) turns(ctx context.Context, id, cursor string, limit int) ([]codexTurn, string, error) {
 	p := fields{"threadId": id, "itemsView": "full", "sortDirection": "desc", "limit": limit}
 	if cursor != "" {
@@ -405,14 +503,31 @@ func (c *codexClient) eventTurn(ctx context.Context, id, event string) (codexTur
 			return codexTurn{}, err
 		}
 		for _, t := range page {
-			for _, i := range t.Items {
-				if i.Type == "userMessage" && (i.ClientID == event || i.eventID() == event) {
-					return codexTurn{ID: t.ID, Status: t.Status}, nil
-				}
+			if t.containsEvent(event) {
+				return codexTurn{ID: t.ID, Status: t.Status}, nil
 			}
 		}
 		if next == "" {
 			return codexTurn{}, nil
+		}
+		cursor = next
+	}
+}
+
+func (c *codexClient) readTurn(ctx context.Context, thread, turn string) (codexTurn, error) {
+	cursor := ""
+	for {
+		page, next, err := c.turns(ctx, thread, cursor, 12)
+		if err != nil {
+			return codexTurn{}, err
+		}
+		for _, t := range page {
+			if t.ID == turn {
+				return t, nil
+			}
+		}
+		if next == "" {
+			return codexTurn{}, errors.New("尚未读到原回合的记录")
 		}
 		cursor = next
 	}

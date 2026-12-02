@@ -420,17 +420,15 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		}
 		response(w, fields{"accepted": true})
 	case r.Method == "POST" && r.URL.Path == "/v1/ack":
-		var a struct {
-			ID string `json:"eventId"`
-		}
-		if !incomingLimit(w, r, &a, 1024) {
+		var a originAck
+		if !incomingLimit(w, r, &a, 4096) {
 			return
 		}
-		if !validID(a.ID) {
+		if !a.valid() {
 			http.Error(w, "invalid event", 400)
 			return
 		}
-		if err := n.removeDelivery(a.ID, peer); err != nil {
+		if err := n.acknowledgeDelivery(peer, a); err != nil {
 			http.Error(w, "存储失败", 500)
 			return
 		}
@@ -449,27 +447,17 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (n *node) removeDelivery(id, peer string) error {
-	d, _ := n.view()
-	found := false
-	for _, p := range d.Pending {
+func (d *db) pendingIndex(id, peer string) int {
+	for i, p := range d.Pending {
 		if p.Event.ID == id && p.Peer == peer {
-			found = true
-			break
+			return i
 		}
 	}
-	if !found {
-		return nil
-	}
-	return n.update(func(d *db) error {
-		for i, p := range d.Pending {
-			if p.Event.ID == id && p.Peer == peer {
-				d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
-				break
-			}
-		}
-		return nil
-	})
+	return -1
+}
+
+func (n *node) removeDelivery(id, peer string) error {
+	return n.acknowledgeDelivery(peer, originAck{ID: id})
 }
 
 const eventHeartbeat = 12 * time.Second
@@ -478,6 +466,10 @@ func (n *node) stream(w http.ResponseWriter, r *http.Request, peer string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	ctl := http.NewResponseController(w)
+	supportsSteer := r.Header.Get(originSteerHeader) == originSteerProtocol
+	if supportsSteer {
+		w.Header().Set(originSteerHeader, originSteerProtocol)
+	}
 	if err := ctl.Flush(); err != nil {
 		return
 	}
@@ -505,7 +497,14 @@ func (n *node) stream(w http.ResponseWriter, r *http.Request, peer string) {
 			if sent[id] {
 				continue
 			}
-			b, _ := json.Marshal(p.Event)
+			event := p.Event
+			if event.Mode == "steer" && !supportsSteer {
+				if d.Controls[p.ReturnKey].Status == "unconfirmed" {
+					continue // An outstanding native call needs its receiver's decision.
+				}
+				event.Mode, event.ExpectedTurn = "queue", ""
+			}
+			b, _ := json.Marshal(event)
 			ctl.SetWriteDeadline(time.Now().Add(6 * time.Second))
 			if _, err := fmt.Fprintf(w, "id: %s\ndata: %s\n\n", id, b); err != nil {
 				return
@@ -539,6 +538,7 @@ func (n *node) subscribe(ctx context.Context, l link) error {
 	req.Header.Set("Authorization", "Bearer "+l.Token)
 	req.Header.Set("Mvp-Agent-Status-Only", "1")
 	req.Header.Set(fileProtocol, "1")
+	req.Header.Set(originSteerHeader, originSteerProtocol)
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -549,9 +549,21 @@ func (n *node) subscribe(ctx context.Context, l link) error {
 	}
 	r := bufio.NewScanner(resp.Body)
 	r.Buffer(make([]byte, 4096), 256<<10)
+	var eventType string
 	for r.Scan() {
+		if r.Text() == "" {
+			eventType = ""
+			continue
+		}
+		if kind, ok := strings.CutPrefix(r.Text(), "event: "); ok {
+			eventType = kind
+			continue
+		}
 		value, ok := strings.CutPrefix(r.Text(), "data: ")
 		if !ok {
+			continue
+		}
+		if eventType != "" {
 			continue
 		}
 		var e envelope
@@ -560,6 +572,10 @@ func (n *node) subscribe(ctx context.Context, l link) error {
 		}
 		if err = n.receive(l, e); err != nil {
 			return err
+		}
+		if e.Mode == "steer" && n.originDecisionOutstanding(l, e.ID) {
+			// The receiver will acknowledge the actual decision from its outbox.
+			continue
 		}
 		if err = post(ctx, client, l.URL, "/v1/ack", l.Token, fields{"eventId": e.ID}, nil); err != nil {
 			return err

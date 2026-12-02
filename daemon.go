@@ -109,6 +109,16 @@ func (n *node) sendOutbox(ctx context.Context, l link) {
 	retries := map[string]retry{}
 	for ctx.Err() == nil {
 		d, ch := n.view()
+		for key, ack := range d.OriginAcks {
+			if key != receivedKey(l.Pin, ack.ID) || time.Now().Before(retries[key].next) {
+				continue
+			}
+			if err := n.sendOriginAck(ctx, l, key, ack); err != nil {
+				retries[key] = retries[key].after(key, err, time.Second)
+			} else {
+				delete(retries, key)
+			}
+		}
 		visited := map[string]bool{}
 		for _, m := range d.Outbox {
 			if d.Local[m.Task].HostID != l.Pin || visited[m.Task] {
@@ -211,6 +221,9 @@ func (d *db) paused(p delivery) bool {
 	return false
 }
 func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
+	if p.Steer != nil {
+		return n.deliverOrigin(ctx, p)
+	}
 	if p.Attempted {
 		var resumed bool
 		d, _ := n.view()
@@ -387,6 +400,15 @@ func (d *db) deliveryHeads() []delivery {
 	seen := make(map[destination]bool)
 	var heads []delivery
 	for _, p := range d.Pending {
+		if p.Steer != nil {
+			// A queued report can own the current turn until completion. A new
+			// steer for that task must still be able to reach it immediately.
+			t := d.Local[p.Event.Task]
+			if p.Steer.Turn == "" || p.Steer.Sent || t.NotificationsPaused || p.Event.Sequence < t.Sequence || t.filesReady(p.Event.Files) {
+				heads = append(heads, p)
+			}
+			continue
+		}
 		if p.Thread == "" || p.Event.To != "origin" && !d.Host.Enabled || !p.Admitted && d.paused(p) {
 			continue
 		}
@@ -438,7 +460,7 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			n.hostMu.Lock()
 			listening := n.lan != nil
 			n.hostMu.Unlock()
-			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1})
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true})
 		case r.Method == "POST" && r.URL.Path == "/quit":
 			response(w, fields{"stopping": true})
 			stop()
@@ -487,11 +509,12 @@ func runNode(dir string) error {
 	if err != nil {
 		return err
 	}
-	n := &node{store: db, dir: dir}
+	n := &node{store: db, dir: dir, ownerRuntime: codexClient{proxy: true}}
 	if err := n.recoverSnapshots(); err != nil {
 		log.Printf("恢复附件暂存记录: %v", err)
 	}
 	defer n.runtime.close()
+	defer n.ownerRuntime.close()
 	d, _ := n.view()
 	if d.Host.Enabled {
 		n.lan, err = n.startLAN(d.Host.Listen, d.Host.AllowFrom)
@@ -598,6 +621,9 @@ func ensureNode(ctx context.Context, dir string) (endpoint, error) {
 	if e, err := findNode(ctx, dir); err == nil {
 		return e, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return endpoint{}, err
+	}
 	bin, err := os.Executable()
 	if err != nil {
 		return endpoint{}, err
@@ -633,12 +659,19 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 		Version       string
 		MultiHost     bool
 		LANProtection int
+		OriginSteer   bool
 	}
 	if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
 		return nil, err
 	}
 	if !health.MultiHost || (op == "host" && !a.Stop && health.LANProtection < 1) {
 		return nil, fmt.Errorf("本机仍在运行旧版后台 %s。现有任务结束后运行 mvp-agent service stop，再重试即可加载已安装的新版", health.Version)
+	}
+	if op == "send" && a.Mode == "steer" && a.To == "origin" && !health.OriginSteer {
+		return nil, fmt.Errorf("当前后台 %s 不支持引导委托聊天，请重新加载新版后台", health.Version)
+	}
+	if op == "status" && (a.WaitSeconds != 0 || a.AfterSequence != nil) && !health.OriginSteer {
+		return nil, fmt.Errorf("当前后台 %s 不支持等待回报，请重新加载新版后台", health.Version)
 	}
 	var result any
 	err = post(ctx, localHTTP, e.URL, "/call", e.Token, command{op, thread, a}, &result)

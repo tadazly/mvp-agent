@@ -189,13 +189,7 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 	if result.Mode == "steer" {
 		e := envelope{ID: uuid(), Task: a.Task, From: from, To: to, Text: a.Text, State: t.Task.State, Mode: "steer", SentAt: time.Now().UTC()}
 		e.Files = n.localFileRefs(a.Task, files)
-		var reply struct {
-			Turn string `json:"turnId"`
-		}
-		err = n.runtime.call(ctx, "turn/steer", fields{"threadId": thread, "expectedTurnId": turn, "input": []fields{{"type": "text", "text": e.message()}}}, &reply)
-		if err == nil && reply.Turn != turn {
-			err = errors.New("Codex 回执的回合不匹配")
-		}
+		err = n.runtime.steer(ctx, thread, turn, e)
 	} else {
 		err = n.runtime.call(ctx, "turn/interrupt", fields{"threadId": thread, "turnId": turn}, nil)
 	}
@@ -244,14 +238,21 @@ func (d *db) pauseWorker(t assignment) {
 }
 
 func (n *node) activeTaskTurn(ctx context.Context, thread, taskID, expected string) (string, error) {
-	info, err := n.runtime.info(ctx, thread)
+	return n.taskTurn(ctx, &n.runtime, thread, taskID, expected, false)
+}
+
+func (n *node) taskTurn(ctx context.Context, client *codexClient, thread, taskID, expected string, origin bool) (string, error) {
+	info, err := client.info(ctx, thread)
 	if err != nil {
 		return "", err
 	}
 	if info.Status.Type != "active" {
+		if origin && info.Status.Type == "notLoaded" {
+			return "", errors.New("当前连接未持有该委托聊天的活动回合")
+		}
 		return "", fmt.Errorf("当前连接未持有该聊天的活动回合（%s）", info.Status.Type)
 	}
-	page, _, err := n.runtime.turns(ctx, thread, "", 1)
+	page, _, err := client.turns(ctx, thread, "", 1)
 	if err != nil {
 		return "", err
 	}
@@ -259,6 +260,12 @@ func (n *node) activeTaskTurn(ctx context.Context, thread, taskID, expected stri
 		return "", errors.New("指定的工作回合已结束或已变更")
 	}
 	d, _ := n.view()
+	if origin {
+		if d.ownsOriginTurn(thread, taskID, page[0]) {
+			return page[0].ID, nil
+		}
+		return "", errors.New("当前回合未明确处理这一项委托")
+	}
 	for _, item := range page[0].Items {
 		if item.Type != "userMessage" {
 			continue

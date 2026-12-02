@@ -16,7 +16,7 @@ import (
 )
 
 func (a args) callTimeout() time.Duration {
-	if len(a.Files) > 0 {
+	if len(a.Files) > 0 || (a.Mode == "steer" && len(a.AttachmentIDs) > 0) {
 		return 30 * time.Minute
 	}
 	return 50 * time.Second
@@ -216,7 +216,7 @@ func (n *node) sendAttachments(ctx context.Context, caller string, a args) (any,
 	if a.Mode == "interrupt" {
 		return nil, errors.New("interrupt 立即停止当前回合，请单独发送附件")
 	}
-	if a.Mode == "steer" {
+	if a.Mode == "steer" && !a.steersOrigin() {
 		return n.steerFiles(ctx, caller, a)
 	}
 	d, _ := n.view()
