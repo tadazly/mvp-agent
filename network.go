@@ -452,6 +452,8 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.Header().Set(fileProtocol, "1")
+			w.Header().Set(fileBudgetHeader, strconv.Itoa(maxTaskFiles))
+			n.noteFileBudget("peer/"+peer, r.Header.Get(fileBudgetHeader))
 		}
 		n.stream(w, r, peer)
 	default:
@@ -550,6 +552,7 @@ func (n *node) subscribe(ctx context.Context, l link) error {
 	req.Header.Set("Authorization", "Bearer "+l.Token)
 	req.Header.Set("Mvp-Agent-Status-Only", "1")
 	req.Header.Set(fileProtocol, "1")
+	req.Header.Set(fileBudgetHeader, strconv.Itoa(maxTaskFiles))
 	req.Header.Set(originSteerHeader, originSteerProtocol)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -559,6 +562,7 @@ func (n *node) subscribe(ctx context.Context, l link) error {
 	if resp.StatusCode != 200 {
 		return errors.New("事件流 HTTP " + strconv.Itoa(resp.StatusCode))
 	}
+	n.noteFileBudget("host/"+l.Pin, resp.Header.Get(fileBudgetHeader))
 	r := bufio.NewScanner(resp.Body)
 	r.Buffer(make([]byte, 4096), 256<<10)
 	var eventType string

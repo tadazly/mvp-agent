@@ -23,6 +23,8 @@ description: 在局域网内把当前 Codex 聊天设为主调度、接单待命
 
 委托方可以直接引导工作会话。主调度收到回报时，结合 `latestOriginUpdate` 和 `status.originUpdates` 验收。委托方缩小范围后，按新范围回传结果。提交 `done` 或 `failed` 时，任务有补充要求则附上已核对的最新 `originRevision`。
 
+单任务累计最多 1,024 个附件、32 GiB，单个最多 16 GiB，每次最多 16 个。复用 `attachmentIds` 不增加占用。超过 128 个时，默认状态只展示最近附件和最新回报引用的附件。需要较早文件时，用 `status(taskId, attachmentOffset=0)` 起按 `nextAttachmentOffset` 翻页。两端尚未确认更高上限时，错误会说明需要更新并连接后台。
+
 | 方式 | 效果 |
 | --- | --- |
 | `status_only` | 工作方向调度、调度向委托方保存最新回报；对方用 `status` 即可查看。适合启动说明、心跳、已知进度。 |

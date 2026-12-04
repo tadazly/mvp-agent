@@ -58,9 +58,12 @@ func (n *node) transferHostFiles(ctx context.Context, l link) {
 				if len(running) >= parallel {
 					break
 				}
+				if f.PeerReceived || (!f.FromOrigin && !f.Shared) {
+					continue
+				}
 				j := fileJob{t.ID, t.Origin, f, l}
 				key := j.key()
-				if f.PeerReceived || (!f.FromOrigin && !f.Shared) || offering[key] || running[key] || time.Now().Before(retries[key].next) {
+				if offering[key] || running[key] || time.Now().Before(retries[key].next) {
 					continue
 				}
 				running[key] = true

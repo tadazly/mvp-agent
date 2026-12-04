@@ -43,9 +43,12 @@ type args struct {
 	OriginRevision int       `json:"originRevision,omitempty"`
 	Files          []string  `json:"files,omitempty"`
 	AttachmentIDs  []string  `json:"attachmentIds,omitempty"`
-	fileStage      bool
-	fileSteer      bool
-	resolvedHost   string // Chosen before taking attachment snapshots.
+
+	AttachmentOffset *int `json:"attachmentOffset,omitempty"`
+
+	fileStage    bool
+	fileSteer    bool
+	resolvedHost string // Chosen before taking attachment snapshots.
 }
 
 func (a args) steersOrigin() bool { return a.Mode == "steer" && a.To == "origin" }
@@ -62,6 +65,7 @@ type node struct {
 	lan          *lanServer
 	fileLocks    [64]sync.Mutex
 	fileProgress sync.Map
+	fileBudgets  sync.Map // Extended limits advertised by the last authenticated SSE connection.
 	ownerRuntime codexClient
 }
 
@@ -161,6 +165,9 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 		}
 		return n.send(thread, a)
 	case "status":
+		if a.AttachmentOffset != nil && (*a.AttachmentOffset < 0 || !validID(a.Task) || a.Resume || a.InspectQueue || a.WaitSeconds != 0 || a.AfterSequence != nil) {
+			return nil, errors.New("附件分页需要 taskId 和非负 attachmentOffset，请单独查询")
+		}
 		if a.InspectQueue {
 			return n.inspectQueue(ctx, thread, a)
 		}
@@ -192,7 +199,7 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 			if thread == d.Host.Dispatcher {
 				t.Watches = d.taskWatches(thread, a.Task)
 			}
-			return n.fileStatus(t), nil
+			return n.filePage(t, a.AttachmentOffset), nil
 		}
 		out := make([]task, 0, len(matches))
 		for _, t := range matches {
@@ -304,6 +311,11 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 				if err := parent.Task.registerFiles(files, false, true, to == "origin"); err != nil {
 					return err
 				}
+				if len(files) > 0 && to == "origin" {
+					if err := n.checkSharedBudget(parent.Task, "peer/"+parent.Peer); err != nil {
+						return err
+					}
+				}
 				now := time.Now().UTC()
 				if from == "worker" {
 					parent.Task.WorkerReport = &report{Text: a.Text, Updated: now, AttachmentIDs: fileIDs(files)}
@@ -385,6 +397,11 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 		t := d.Local[result]
 		if err := t.registerFiles(files, true, true, false); err != nil {
 			return err
+		}
+		if len(files) > 0 {
+			if err := n.checkSharedBudget(t, "host/"+t.HostID); err != nil {
+				return err
+			}
 		}
 		d.Local[result] = t
 		dest := ""

@@ -125,7 +125,10 @@ type task struct {
 	ReportFiles         []string       `json:"reportAttachmentIds,omitempty"`
 	Attachments         []attachment   `json:"attachments,omitempty"`
 
-	Watches []subagentWatch `json:"subagentWatches,omitempty"` // Dispatcher status response only.
+	Watches              []subagentWatch `json:"subagentWatches,omitempty"` // Dispatcher status response only.
+	AttachmentCount      int             `json:"attachmentCount,omitempty"`
+	AttachmentBytes      int64           `json:"attachmentBytes,omitempty"`
+	NextAttachmentOffset *int            `json:"nextAttachmentOffset,omitempty"`
 }
 
 type report struct {

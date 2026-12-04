@@ -34,7 +34,7 @@ func tool(name, desc string, props map[string]string, required ...string) toolDe
 		if k == "stop" || k == "resume" || k == "listPeers" || k == "inspectQueue" {
 			typ = "boolean"
 		}
-		if k == "originRevision" || k == "waitSeconds" || k == "afterSequence" {
+		if k == "originRevision" || k == "waitSeconds" || k == "afterSequence" || k == "attachmentOffset" {
 			typ = "integer"
 		}
 		p[k] = fields{"type": typ, "description": v}
@@ -66,8 +66,9 @@ var operations = []toolDef{
 		"attachmentIds":  "转交本任务已校验的附件时传这些 ID，可从 status.attachments 或入站消息取得。",
 	}, "requestId"),
 	tool("status", "读取最近回报。委托方明确要在本轮等回报时，可限定等待时间，收到更新和已校验的附件就返回。", map[string]string{
-		"inspectQueue": "任务疑似停滞时传 true 和 taskId，只读查看本机及原主机的队列积压和最近恢复记录。state 是任务的上次状态，不能证明当前有回合在运行。",
-		"taskId":       "可选，指定一个任务。", "resume": "用户希望恢复本聊天此任务的推送时传 true，并指定 taskId。缺省只读。",
+		"attachmentOffset": "与 taskId 单独使用，从 0 起按登记顺序每页最多 16 个。大任务默认展示最近附件和当前回报的引用。完整列表按 nextAttachmentOffset 继续读取。",
+		"inspectQueue":     "任务疑似停滞时传 true 和 taskId，只读查看本机及原主机的队列积压和最近恢复记录。state 是任务的上次状态，不能证明当前有回合在运行。",
+		"taskId":           "可选，指定一个任务。", "resume": "用户希望恢复本聊天此任务的推送时传 true，并指定 taskId。缺省只读。",
 		"waitSeconds":   "委托方等待指定任务的新回报，1 到 30 秒。到期返回当前状态和 waitStatus=timeout。",
 		"afterSequence": "与 waitSeconds 同用，传已读的 reportSequence，缺省从 0 开始。",
 	}),

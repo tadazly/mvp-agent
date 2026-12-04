@@ -23,11 +23,12 @@ func (a args) callTimeout() time.Duration {
 }
 
 const (
-	maxSendFiles       = 16
-	maxTaskFiles       = 128
-	maxFileSize  int64 = 16 << 30
-	maxTaskSize  int64 = 32 << 30
-	fileChunk    int64 = 4 << 20
+	maxSendFiles          = 16
+	legacyTaskFiles       = 128
+	maxTaskFiles          = 1024
+	maxFileSize     int64 = 16 << 30
+	maxTaskSize     int64 = 32 << 30
+	fileChunk       int64 = 4 << 20
 )
 
 // Path is populated only when presenting a verified file to a local chat.
@@ -97,6 +98,13 @@ func (t task) fileIndex(id string) int {
 	return slices.IndexFunc(t.Attachments, func(f attachment) bool { return f.ID == id })
 }
 
+func checkFileCount(current, added int) error {
+	if added > 0 && current+added > maxTaskFiles {
+		return fmt.Errorf("单任务最多 %d 个附件，已有 %d 个，本次新增 %d 个", maxTaskFiles, current, added)
+	}
+	return nil
+}
+
 func (t *task) registerFiles(refs []fileRef, origin, ready, shared bool) error {
 	if len(refs) == 0 {
 		return nil
@@ -108,23 +116,38 @@ func (t *task) registerFiles(refs []fileRef, origin, ready, shared bool) error {
 	for _, f := range t.Attachments {
 		total += f.Size
 	}
-	for _, f := range refs {
+	// Validate the whole batch before changing even the in-memory task.
+	var indexes [maxSendFiles]int
+	added := 0
+	for j, f := range refs {
 		if f.Path != "" || !validFilename(f.Name) || f.Size < 0 || f.Size > maxFileSize || !validKey(f.SHA256) || f.SHA256 != strings.ToLower(f.SHA256) {
 			return errors.New("附件的名称、大小或 SHA-256 无效")
 		}
 		i := t.fileIndex(f.ID)
+		indexes[j] = i
 		if i < 0 {
+			added++
 			total += f.Size
-			if len(t.Attachments) >= maxTaskFiles || total > maxTaskSize {
-				return errors.New("超出单任务附件预算（128 个或 32 GiB）")
-			}
-			t.Attachments = append(t.Attachments, attachment{fileRef: f, FromOrigin: origin, Ready: ready, Shared: shared})
 			continue
 		}
 		old := &t.Attachments[i]
 		if old.fileRef != f || origin && !old.FromOrigin && !old.Shared {
 			return errAccess
 		}
+	}
+	if err := checkFileCount(len(t.Attachments), added); err != nil {
+		return err
+	}
+	if total > maxTaskSize {
+		return fmt.Errorf("单任务附件合计超过 %d GiB", maxTaskSize>>30)
+	}
+	for j, f := range refs {
+		i := indexes[j]
+		if i < 0 {
+			t.Attachments = append(t.Attachments, attachment{fileRef: f, FromOrigin: origin, Ready: ready, Shared: shared})
+			continue
+		}
+		old := &t.Attachments[i]
 		old.Ready = old.Ready || ready
 		old.Shared = old.Shared || shared
 	}
@@ -189,7 +212,45 @@ type transferProgress struct {
 }
 
 func (n *node) fileStatus(t task) task {
-	t.Attachments = slices.Clone(t.Attachments)
+	return n.filePage(t, nil)
+}
+
+// Keep small-task responses intact. On a large task preserve the last
+// report references even when the reported files predate the latest page.
+func (n *node) filePage(t task, offset *int) task {
+	all := t.Attachments
+	t.AttachmentCount = len(all)
+	for _, f := range all {
+		t.AttachmentBytes += f.Size
+	}
+	switch {
+	case offset != nil:
+		start := min(len(all), *offset)
+		end := min(len(all), start+maxSendFiles)
+		t.Attachments = slices.Clone(all[start:end])
+		if end < len(all) {
+			t.NextAttachmentOffset = &end
+		}
+	case len(all) > legacyTaskFiles:
+		t.NextAttachmentOffset = new(int) // Full chronological list starts at 0.
+		keep := map[string]bool{}
+		for _, id := range t.ReportFiles {
+			keep[id] = true
+		}
+		if t.WorkerReport != nil {
+			for _, id := range t.WorkerReport.AttachmentIDs {
+				keep[id] = true
+			}
+		}
+		t.Attachments = make([]attachment, 0, maxSendFiles+len(keep))
+		for i, f := range all {
+			if i >= len(all)-maxSendFiles || keep[f.ID] {
+				t.Attachments = append(t.Attachments, f)
+			}
+		}
+	default:
+		t.Attachments = slices.Clone(all)
+	}
 	for i := range t.Attachments {
 		f := &t.Attachments[i]
 		if f.Ready {
@@ -246,6 +307,9 @@ func (n *node) sendAttachments(ctx context.Context, caller string, a args) (any,
 	}
 	refs, err := t.selectFiles(a.AttachmentIDs, false)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkFileCount(len(t.Attachments), len(a.Files)); err != nil {
 		return nil, err
 	}
 	target := a.Task

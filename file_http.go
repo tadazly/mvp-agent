@@ -16,11 +16,42 @@ import (
 )
 
 const (
-	fileProtocol = "Mvp-Agent-Files"
-	fileOffset   = "Mvp-Agent-Offset"
-	fileVerified = "Mvp-Agent-Verified"
-	fileOrigin   = "Mvp-Agent-Origin"
+	fileProtocol     = "Mvp-Agent-Files"
+	fileBudgetHeader = "Mvp-Agent-Task-Files"
+	fileOffset       = "Mvp-Agent-Offset"
+	fileVerified     = "Mvp-Agent-Verified"
+	fileOrigin       = "Mvp-Agent-Origin"
 )
+
+func (n *node) noteFileBudget(key, header string) {
+	limit, err := strconv.Atoi(header)
+	if err == nil && limit >= maxTaskFiles {
+		n.fileBudgets.Store(key, true)
+	} else {
+		n.fileBudgets.Delete(key)
+	}
+}
+
+// Worker-only attachments do not consume space on the origin computer.
+// Never queue more distinct shared IDs than a legacy receiver can store.
+func (n *node) checkSharedBudget(t task, key string) error {
+	if len(t.Attachments) <= legacyTaskFiles {
+		return nil
+	}
+	if _, ok := n.fileBudgets.Load(key); ok {
+		return nil
+	}
+	count := 0
+	for _, f := range t.Attachments {
+		if f.FromOrigin || f.Shared {
+			count++
+		}
+	}
+	if count > legacyTaskFiles {
+		return fmt.Errorf("对端尚未确认支持超过 %d 个附件，请更新并连接两端后台后重试", legacyTaskFiles)
+	}
+	return nil
+}
 
 func (n *node) noteFilePeer(peer string) error {
 	d, _ := n.view()
