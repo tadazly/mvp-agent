@@ -283,6 +283,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 	expires := time.Now().UTC().Add(10 * time.Minute)
 	err = n.update(func(d *db) error {
 		d.Host = hostConfig{Dispatcher: thread, Workspace: dir, Listen: n.lan.address, Enabled: true, AllowFrom: rules}
+		d.retireWatches()
 		for i, p := range d.Pending {
 			if p.Event.To == "dispatcher" {
 				d.Pending[i].Thread = thread

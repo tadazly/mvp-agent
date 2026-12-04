@@ -25,7 +25,7 @@ def main():
         )
     init, listed = [json.loads(line)["result"] for line in result.stdout.splitlines()]
     assert init["serverInfo"]["version"] == manifest["version"]
-    assert {t["name"] for t in listed["tools"]} == {"host", "hosts", "pair", "send", "status", "history", "work"}
+    assert {t["name"] for t in listed["tools"]} == {"host", "hosts", "pair", "send", "status", "history", "work", "watch"}
 
 
 if __name__ == "__main__":

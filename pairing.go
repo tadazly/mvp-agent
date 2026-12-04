@@ -177,6 +177,7 @@ func (n *node) managePeers(d db, a args) (any, error) {
 	if allowed {
 		err := n.update(func(d *db) error {
 			d.Peers[id] = false
+			d.retireWatches()
 			delete(d.FilePeers, id)
 			for k, i := range d.Invites {
 				if i.Paired == id {

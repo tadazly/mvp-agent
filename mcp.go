@@ -73,6 +73,12 @@ var operations = []toolDef{
 	}),
 	tool("history", "在主调度已授权的项目中按名称查询历史会话。", map[string]string{"workspace": "可选，所查子项目的绝对路径。", "query": "可选，聊天标题中的文字。", "cursor": "下一页游标。"}),
 	tool("work", "为任务创建独立 Codex 工作会话，或从选定的项目历史 fork，重复调用复用已绑定的工作会话。", map[string]string{"taskId": "已收到的任务 ID。", "text": "交给工作会话的任务说明，缺省使用原始委托。", "sourceThreadId": "可选，history 查到的本机项目历史。", "workspace": "可选，授权范围内的项目目录。"}, "taskId"),
+	tool("watch", "主调度可选登记本回合启动或续派的直属 subagent 的单轮完成事件。仅记录事实，不判定结果或执行任务。status(taskId) 可查 subagentWatches。", map[string]string{
+		"taskId": "所属委托。", "requestId": "本任务内本轮登记的唯一标识。重试、标记已处理或取消时沿用。",
+		"agentPath": "登记时必填，使用 Codex 返回的完整路径，如 /root/review。", "expectedTurnId": "可选，限定子回合 ID。",
+		"mode":   "登记时必选。queue 在本回合和子回合都结束后给原主调度排队一次。status_only 只记录。",
+		"action": "省略表示登记。handled 标记已自行处理，cancel 取消登记。两者只传 taskId 和 requestId，不影响子会话。",
+	}, "taskId", "requestId"),
 }
 
 type mcpRequest struct {
@@ -88,6 +94,7 @@ func mcpTool(ctx context.Context, dir string, raw json.RawMessage) (any, error) 
 		Arguments json.RawMessage
 		Meta      struct {
 			Thread string `json:"threadId"`
+			Turn   string `json:"turnId"`
 		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -111,6 +118,9 @@ func mcpTool(ctx context.Context, dir string, raw json.RawMessage) (any, error) 
 		if err := decodeOne(strings.NewReader(string(p.Arguments)), &a); err != nil {
 			return nil, err
 		}
+	}
+	if p.Name == "watch" {
+		a.ParentTurn = p.Meta.Turn
 	}
 	return callNode(ctx, dir, p.Name, p.Meta.Thread, a)
 }

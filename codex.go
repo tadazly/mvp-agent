@@ -374,15 +374,17 @@ func (e envelope) message() string {
 	var header string
 	switch {
 	case e.To == "worker":
-		header = "本任务的工作指示。按用户要求执行。日常进度用 status_only 记录，需要决定或交付时再通知调度。"
+		header = "本任务的工作指示。"
 	case e.From == "worker":
-		header = "本任务工作方的回报。按委托方当前要求验收；latestOriginUpdate 是委托方在派单后的补充或变更。核对 status.originUpdates，向委托方回传终态时附最新 originRevision。"
+		header = "本任务工作方的回报。latestOriginUpdate 是委托方最近的补充或变更。"
+	case e.From == "subagent":
+		header = "本任务的独立会话状态通知。"
 	case e.From == "service":
-		header = "工作回合状态通知。尊重停止操作，等候新的工作指示。"
+		header = "工作回合状态通知。"
 	case e.To == "origin":
-		header = "委托任务回报。在当前聊天告知用户即可，只有新的要求才需要向对端发消息。"
+		header = "委托任务回报，无需回执。"
 	default:
-		header = "委托方发来的任务要求。派工后结束当前回合，后续需要处理的回报会唤醒本聊天。"
+		header = "委托方发来的任务要求。"
 	}
 	return "[mvp-agent] " + header + "\n" + string(body)
 }

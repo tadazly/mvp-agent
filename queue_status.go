@@ -144,6 +144,9 @@ func (n *node) inspectQueue(ctx context.Context, thread string, a args) (queueRe
 		return result, nil
 	}
 	if t, ok := d.Tasks[a.Task]; ok && (thread == d.Host.Dispatcher || thread == t.Task.Worker) {
+		if thread == d.Host.Dispatcher {
+			t.Task.Watches = d.taskWatches(thread, a.Task)
+		}
 		return queueResult{task: n.fileStatus(t.Task), Local: d.queueSnapshot(t.Task, true)}, nil
 	}
 	return queueResult{}, errAccess

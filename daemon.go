@@ -214,7 +214,11 @@ func (d *db) paused(p delivery) bool {
 	case "origin":
 		return d.Local[p.Event.Task].NotificationsPaused
 	case "dispatcher":
-		return p.Event.From != "origin" && d.Tasks[p.Event.Task].Task.NotificationsPaused
+		t := d.Tasks[p.Event.Task]
+		if p.Event.Subagent != nil && (!d.Host.Enabled || t.WorkerPaused || t.Task.State == "paused") {
+			return true
+		}
+		return p.Event.From != "origin" && t.Task.NotificationsPaused
 	case "worker":
 		return d.Tasks[p.Event.Task].WorkerPaused
 	}
@@ -295,7 +299,7 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 	}); err != nil || !send {
 		return false, err
 	}
-	if p.Event.To == "dispatcher" {
+	if p.Event.To == "dispatcher" && p.Event.Subagent == nil {
 		d, _ := n.view()
 		updates := d.Tasks[p.Event.Task].Task.OriginUpdates
 		if len(updates) > 0 {
@@ -432,7 +436,7 @@ func (n *node) interruptedWork(p delivery, status string) error {
 				d.pauseWorker(t)
 				t = d.Tasks[p.Event.Task]
 			}
-			note := "工作回合已结束（" + status + "）。请在收到新的工作要求时再继续。"
+			note := "工作回合已结束（" + status + "）。"
 			d.emit(t, "service", "dispatcher", note, t.Task.State)
 			break
 		}
@@ -477,8 +481,24 @@ func (d *db) deliveryHeads() []delivery {
 
 func (n *node) deliveries(ctx context.Context) {
 	retries := map[string]retry{}
+	var previous <-chan struct{}
 	for ctx.Err() == nil {
 		d, ch := n.view()
+		// Cancellation or a change of dispatcher can retire a delivery
+		// outside this loop. Discard its cached retry and rollout offset.
+		if ch != previous && len(retries) != 0 {
+			live := make(map[string]bool, len(d.Pending))
+			for _, p := range d.Pending {
+				live[p.Event.ID] = true
+			}
+			for id := range retries {
+				if !live[id] {
+					delete(retries, id)
+					delete(n.rollouts, id)
+				}
+			}
+		}
+		previous = ch
 		for _, p := range d.deliveryHeads() {
 			if time.Now().Before(retries[p.Event.ID].next) {
 				continue
@@ -508,7 +528,7 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			n.hostMu.Lock()
 			listening := n.lan != nil
 			n.hostMu.Unlock()
-			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true})
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true, "subagentWatch": true})
 		case r.Method == "POST" && r.URL.Path == "/quit":
 			response(w, fields{"stopping": true})
 			stop()
@@ -593,7 +613,7 @@ func runNode(dir string) error {
 	server := &http.Server{Handler: n.serveLocal(e.Token, cancel), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
-	loops := []func(context.Context){n.outgoing, n.events, n.deliveries, n.restoreListener, n.transferFiles}
+	loops := []func(context.Context){n.outgoing, n.events, n.deliveries, n.restoreListener, n.transferFiles, n.watchSubagents}
 	joined := make(chan struct{}, len(loops))
 	for _, loop := range loops {
 		go func(f func(context.Context)) { defer func() { joined <- struct{}{} }(); f(ctx) }(loop)
@@ -709,6 +729,7 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 		LANProtection   int
 		OriginSteer     bool
 		QueueInspection bool
+		SubagentWatch   bool
 	}
 	if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
 		return nil, err
@@ -724,6 +745,9 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 	}
 	if op == "status" && a.InspectQueue && !health.QueueInspection {
 		return nil, fmt.Errorf("当前后台 %s 不支持查询队列，请重新加载新版后台", health.Version)
+	}
+	if op == "watch" && !health.SubagentWatch {
+		return nil, fmt.Errorf("当前后台 %s 不支持独立回合通知，请重新加载新版后台", health.Version)
 	}
 	var result any
 	err = post(ctx, localHTTP, e.URL, "/call", e.Token, command{op, thread, a}, &result)

@@ -32,6 +32,9 @@ type args struct {
 	Query          string    `json:"query,omitempty"`
 	Cursor         string    `json:"cursor,omitempty"`
 	Mode           string    `json:"mode,omitempty"`
+	AgentPath      string    `json:"agentPath,omitempty"`
+	Action         string    `json:"action,omitempty"`
+	ParentTurn     string    `json:"parentTurnId,omitempty"`
 	Turn           string    `json:"expectedTurnId,omitempty"`
 	Resume         bool      `json:"resume,omitempty"`
 	InspectQueue   bool      `json:"inspectQueue,omitempty"`
@@ -77,7 +80,7 @@ var errRequest = errors.New("同一个 requestId 已用于不同内容")
 
 const returnNotice = "本次委托操作已保存。进展和结果回到当前聊天；发送方选择实时引导、排队通知或仅更新状态。"
 
-const workNotice = "工作会话已绑定，将独立执行。结束本次派工回复，主调度即可处理队列中的其他委托与工作回报。"
+const workNotice = "本任务已绑定独立工作会话。"
 
 var states = []string{"accepted", "running", "needs_input", "done", "failed", "paused"}
 
@@ -135,6 +138,8 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 		return n.pair(ctx, thread, a)
 	case "hosts":
 		return d.listHosts(thread), nil
+	case "watch":
+		return n.watch(ctx, thread, a)
 	case "send":
 		if a.Task != "" && a.HostID != "" {
 			return nil, errors.New("已有任务已绑定主机，请仅传 taskId；hostId 用于新委托")
@@ -183,6 +188,9 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 			t, ok := matches[a.Task]
 			if !ok {
 				return nil, errAccess
+			}
+			if thread == d.Host.Dispatcher {
+				t.Watches = d.taskWatches(thread, a.Task)
 			}
 			return n.fileStatus(t), nil
 		}
@@ -327,6 +335,9 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					}
 				}
 				d.Tasks[a.Task] = parent
+				if parent.Task.State == "done" || parent.Task.State == "failed" {
+					d.retireWatches()
+				}
 				if from != "worker" || a.Mode != "status_only" {
 					p := d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode)
 					p.ResumeWorker, p.Event.Files = resumeWorker, files
@@ -468,7 +479,7 @@ func (n *node) accept(peer string, m submission) error {
 // The peer never supplies a local destination thread. Resolve it from the
 // binding committed before the originating computer first sent the task.
 func (n *node) receive(l link, e envelope) error {
-	if !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !slices.Contains(states, e.State) ||
+	if e.Subagent != nil || !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !slices.Contains(states, e.State) ||
 		(e.Mode != "" && e.Mode != "queue" && e.Mode != "status_only" && e.Mode != "steer") || (e.ExpectedTurn != "" && (e.Mode != "steer" || !validID(e.ExpectedTurn))) {
 		return errors.New("无效的回报")
 	}

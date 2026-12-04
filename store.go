@@ -124,6 +124,8 @@ type task struct {
 	Sequence            uint64         `json:"reportSequence,omitempty"`
 	ReportFiles         []string       `json:"reportAttachmentIds,omitempty"`
 	Attachments         []attachment   `json:"attachments,omitempty"`
+
+	Watches []subagentWatch `json:"subagentWatches,omitempty"` // Dispatcher status response only.
 }
 
 type report struct {
@@ -164,6 +166,8 @@ type envelope struct {
 	SentAt             time.Time     `json:"sentAt,omitzero"`
 	LatestOriginUpdate *originUpdate `json:"latestOriginUpdate,omitempty"`
 	Files              []fileRef     `json:"attachments,omitempty"`
+
+	Subagent *subagentRound `json:"subagent,omitempty"` // Local notifications only.
 }
 
 type delivery struct {
@@ -215,6 +219,7 @@ type db struct {
 	FilePeers     map[string]bool   `json:",omitempty"`
 	HostFiles     bool              `json:",omitempty"`
 	Tasks         map[string]assignment
+	Watches       map[string]watchRecord `json:",omitempty"` // Host-local, keyed by child turn.
 	Local         map[string]task
 	Receipts      map[string]receipt
 	Controls      map[string]controlReceipt `json:",omitempty"`
