@@ -120,6 +120,7 @@ type task struct {
 	WorkerReport        *report        `json:"workerReport,omitempty"`
 	OriginUpdates       []originUpdate `json:"originUpdates,omitempty"`
 	NotificationsPaused bool           `json:"notificationsPaused,omitempty"`
+	LastQueueRecovery   *queueRecovery `json:"lastQueueRecovery,omitempty"`
 	Sequence            uint64         `json:"reportSequence,omitempty"`
 	ReportFiles         []string       `json:"reportAttachmentIds,omitempty"`
 	Attachments         []attachment   `json:"attachments,omitempty"`
@@ -169,6 +170,7 @@ type delivery struct {
 	Event        envelope
 	Attempted    bool
 	Admitted     bool
+	ObservedTurn string         `json:",omitempty"` // Matched to a user input, not proof of execution.
 	ResumeWorker bool           `json:",omitempty"`
 	Thread       string         // Set for a local Codex queue.
 	Peer         string         // Set for a return to a paired computer.

@@ -17,6 +17,8 @@ description: 在局域网内把当前 Codex 聊天设为主调度、接单待命
 
 用户明确说要在本轮等结果，可用 `status(taskId, waitSeconds, afterSequence)` 等待最多 30 秒，已读序号取上一次的 `reportSequence`，首次可省略。它也适用于私有 stdio 桌面会话。到期根据用户给的时间说明当前进度，普通派单无需持续等待。
 
+用户追问是否停滞时，用 `status(taskId, inspectQueue=true)` 查本机和主机的队列。结合 `updatedAt`、`pendingCount` 和 `headStage` 说明已核实的进展。`running` 是任务上次报告的状态。`admitted` 只证明 Codex 收下了消息，`awaiting_turn_end` 表示已找到该消息的回合，结束情况待核实。`hostQueueError` 表示主机队列未知。遇到 `lastQueueRecovery`，先核对该任务已有结果和最新要求，避免重复执行旧指令。只有确认 Codex 崩溃、目标聊天恢复后仍没有新回合结束时，才建议用户在原聊天询问一次进展，让插件核实恢复。不要为探测活跃状态反复派单。
+
 用户要求随任务发送或取回文件时，在 `send.files` 传当前聊天工作目录中的文件路径。附件在后台传输。收到消息后，使用 `attachments[].localPath` 读取本机已校验的副本。工作方用 `files` 提交结果，调度向委托方回传时用 `attachmentIds` 转交本任务的相应结果。委托方可向用户展示本机收件路径。若只上传补充文件，已有任务可用 `status_only`。传输进度看 `status.attachments`，`peerReceived` 表示对端已签收。文件交付回执由插件自动处理。
 
 委托方可以直接引导工作会话。主调度收到回报时，结合 `latestOriginUpdate` 和 `status.originUpdates` 验收。委托方缩小范围后，按新范围回传结果。提交 `done` 或 `failed` 时，任务有补充要求则附上已核对的最新 `originRevision`。

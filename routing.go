@@ -34,6 +34,7 @@ type args struct {
 	Mode           string    `json:"mode,omitempty"`
 	Turn           string    `json:"expectedTurnId,omitempty"`
 	Resume         bool      `json:"resume,omitempty"`
+	InspectQueue   bool      `json:"inspectQueue,omitempty"`
 	WaitSeconds    int       `json:"waitSeconds,omitempty"`
 	AfterSequence  *uint64   `json:"afterSequence,omitempty"`
 	OriginRevision int       `json:"originRevision,omitempty"`
@@ -155,6 +156,9 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 		}
 		return n.send(thread, a)
 	case "status":
+		if a.InspectQueue {
+			return n.inspectQueue(ctx, thread, a)
+		}
 		if a.WaitSeconds != 0 || a.AfterSequence != nil {
 			return n.waitForReport(ctx, thread, a)
 		}

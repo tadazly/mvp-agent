@@ -379,6 +379,17 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.Method == "POST" && r.URL.Path == "/v1/queue/status":
+		var q queueQuery
+		if !incomingLimit(w, r, &q, 256) {
+			return
+		}
+		s, err := n.hostQueue(peer, q)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		response(w, s)
 	case r.Method == "POST" && r.URL.Path == "/v1/files":
 		if err := n.noteFilePeer(peer); err != nil {
 			http.Error(w, "附件协议不可用", 403)

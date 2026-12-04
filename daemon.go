@@ -225,6 +225,11 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 		return n.deliverOrigin(ctx, p)
 	}
 	if p.Attempted {
+		// Once the user input and its start marker are known, follow new
+		// lifecycle records instead of reloading full turns every two seconds.
+		if c := n.rollouts[p.Event.ID]; c.started && c.thread == p.Thread && c.turn == p.ObservedTurn {
+			return n.desktopDelivery(ctx, p, c.turn)
+		}
 		var resumed bool
 		d, _ := n.view()
 		if p.Event.To == "worker" && !d.Tasks[p.Event.Task].WorkerPaused {
@@ -253,26 +258,15 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 		status := turn.Status
 		// A read from a different App Server can synthesize "interrupted"
 		// for a desktop turn that is still running on its owner.
-		if p.Event.To != "worker" && status == "interrupted" {
-			status, err = n.confirmDesktopTurn(ctx, p.Thread, turn.ID)
-			if err != nil {
-				return false, err
-			}
+		if p.Event.To != "worker" && (status == "interrupted" || status == "inProgress") {
+			return n.desktopDelivery(ctx, p, turn.ID)
 		}
 		if status != "" {
-			if status != "inProgress" {
-				delete(n.rollouts, p.Thread)
-			}
-			if p.Event.To != "worker" && status == "inProgress" {
-				return false, nil
-			}
-			if p.Event.To != "worker" && status == "interrupted" {
-				return true, n.pauseNotifications(p)
-			}
+			delete(n.rollouts, p.Event.ID)
 			if p.Event.To == "worker" && status != "completed" {
 				if status == "inProgress" {
 					if !resumed {
-						return false, nil
+						return false, n.markObserved(p, turn.ID)
 					}
 					t, err := n.runtime.info(ctx, p.Thread)
 					if err != nil || t.Status.Type != "idle" {
@@ -313,6 +307,59 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 		return false, err
 	}
 	return false, n.markEvent(p.Event.ID, true)
+}
+
+func (n *node) desktopDelivery(ctx context.Context, p delivery, turn string) (bool, error) {
+	status, err := n.confirmDesktopTurn(ctx, p, turn)
+	if err != nil {
+		return false, err
+	}
+	switch status {
+	case "completed":
+		return true, n.removeDelivery(p.Event.ID, "")
+	case "interrupted":
+		return true, n.pauseNotifications(p)
+	case "superseded":
+		return true, n.recoverDelivery(p, turn)
+	}
+	return false, n.markObserved(p, turn)
+}
+
+func (n *node) markObserved(p delivery, turn string) error {
+	if p.ObservedTurn == turn {
+		return nil
+	}
+	return n.update(func(d *db) error {
+		if i := d.pendingIndex(p.Event.ID, ""); i >= 0 && d.Pending[i].Thread == p.Thread {
+			d.Pending[i].Admitted = true
+			d.Pending[i].ObservedTurn = turn
+		}
+		return nil
+	})
+}
+
+// The event reached its chat but its outcome is unknown. Retire only that
+// event and record why in the same transaction. Never replay it or infer
+// a task result, pause, or new report sequence from a missing end marker.
+func (n *node) recoverDelivery(p delivery, turn string) error {
+	return n.update(func(d *db) error {
+		i := d.pendingIndex(p.Event.ID, "")
+		if i < 0 || d.Pending[i].Thread != p.Thread {
+			return nil
+		}
+		d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
+		rec := &queueRecovery{Event: p.Event.ID, Turn: turn, To: p.Event.To, At: time.Now().UTC()}
+		if p.Event.To == "origin" {
+			t := d.Local[p.Event.Task]
+			t.LastQueueRecovery = rec
+			d.Local[p.Event.Task] = t
+		} else {
+			t := d.Tasks[p.Event.Task]
+			t.Task.LastQueueRecovery = rec
+			d.Tasks[p.Event.Task] = t
+		}
+		return nil
+	})
 }
 
 // Codex holds the native queue after an interrupt. Start the exact queued
@@ -440,6 +487,7 @@ func (n *node) deliveries(ctx context.Context) {
 			done, err := n.deliver(c, p)
 			cancel()
 			if done && err == nil {
+				delete(n.rollouts, p.Event.ID)
 				delete(retries, p.Event.ID)
 			} else {
 				retries[p.Event.ID] = retries[p.Event.ID].after(p.Event.ID, err, 2*time.Second)
@@ -460,7 +508,7 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			n.hostMu.Lock()
 			listening := n.lan != nil
 			n.hostMu.Unlock()
-			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true})
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true})
 		case r.Method == "POST" && r.URL.Path == "/quit":
 			response(w, fields{"stopping": true})
 			stop()
@@ -656,10 +704,11 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 		return nil, err
 	}
 	var health struct {
-		Version       string
-		MultiHost     bool
-		LANProtection int
-		OriginSteer   bool
+		Version         string
+		MultiHost       bool
+		LANProtection   int
+		OriginSteer     bool
+		QueueInspection bool
 	}
 	if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
 		return nil, err
@@ -672,6 +721,9 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 	}
 	if op == "status" && (a.WaitSeconds != 0 || a.AfterSequence != nil) && !health.OriginSteer {
 		return nil, fmt.Errorf("当前后台 %s 不支持等待回报，请重新加载新版后台", health.Version)
+	}
+	if op == "status" && a.InspectQueue && !health.QueueInspection {
+		return nil, fmt.Errorf("当前后台 %s 不支持查询队列，请重新加载新版后台", health.Version)
 	}
 	var result any
 	err = post(ctx, localHTTP, e.URL, "/call", e.Token, command{op, thread, a}, &result)

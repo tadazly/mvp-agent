@@ -192,8 +192,10 @@ func (n *node) reconcileOrigin(ctx context.Context, p delivery) (bool, error) {
 		}
 		// An independent reader can synthesize this status while the owner
 		// is still running. Re-read items after the real lifecycle ends.
-		status, checkErr := n.confirmDesktopTurn(ctx, p.Thread, p.Steer.Turn)
-		if checkErr == nil && status != "inProgress" {
+		status, checkErr := n.confirmDesktopTurn(ctx, p, p.Steer.Turn)
+		// A later completed turn cannot prove that an unconfirmed steer
+		// was absent from the original turn's incomplete history.
+		if checkErr == nil && (status == "completed" || status == "interrupted") {
 			turn, err = n.runtime.readTurn(ctx, p.Thread, p.Steer.Turn)
 		} else {
 			turn.Status = "inProgress"
