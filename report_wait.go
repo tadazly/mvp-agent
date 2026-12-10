@@ -35,6 +35,9 @@ func (n *node) waitForReport(ctx context.Context, thread string, a args) (report
 		if after > t.Sequence {
 			return reportWaitResult{}, errors.New("afterSequence 超过本任务的最新 reportSequence")
 		}
+		if t.LastReportRef != "" && t.LastSummary != "" {
+			t.Last, t.LastSummary = t.LastSummary, ""
+		}
 		if t.Sequence > after {
 			if _, err := t.selectFiles(t.ReportFiles, true); err == nil {
 				return reportWaitResult{n.fileStatus(t), "updated"}, nil

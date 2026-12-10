@@ -87,9 +87,9 @@ func TestOriginSteerReport(t *testing.T) {
 					t.Error("wrong native turn")
 				}
 				msg := req.Params["input"].([]any)[0].(map[string]any)["text"].(string)
-				_, raw, _ := strings.Cut(msg, "\n")
-				var e envelope
-				if json.Unmarshal([]byte(raw), &e) != nil || e.Task != taskID || e.State != "needs_input" || e.Text != "check the preview" || len(e.Files) != 1 || e.Files[0].Path != origin.filePath(taskID, ref) {
+				e, err := origin.readReport(chat, reportRef(req.Params["clientUserMessageId"].(string)))
+				if err != nil || !strings.Contains(msg, "preview needs review") || strings.Contains(msg, "check the preview") ||
+					e.Task != taskID || e.State != "needs_input" || e.Text != "check the preview" || len(e.Files) != 1 || e.Files[0].Path != origin.filePath(taskID, ref) {
 					t.Error("wrong steered report", e)
 				}
 				if err := verifyFile(origin.filePath(taskID, ref), ref); err != nil {
@@ -132,7 +132,7 @@ func TestOriginSteerReport(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	a := args{Task: taskID, Key: "return", Text: "check the preview", Mode: "steer", To: "origin", State: "needs_input", AttachmentIDs: []string{ref.ID}}
+	a := args{Task: taskID, Key: "return", Text: "check the preview", Summary: "preview needs review", Mode: "steer", To: "origin", State: "needs_input", AttachmentIDs: []string{ref.ID}}
 	implicit := a
 	implicit.Mode, implicit.To = "", ""
 	call := func(a args, want string) controlResult {
@@ -227,13 +227,14 @@ func TestOriginSteerReport(t *testing.T) {
 
 func TestOriginTurnRequiresTaskEvidence(t *testing.T) {
 	a, b, chat, other := uuid(), uuid(), uuid(), uuid()
-	d := emptyDB()
+	n := testNode(t)
+	d := &n.data
 	d.Local[a] = newOriginTask(a, chat, "h", "A", "running")
 	d.Local[b] = newOriginTask(b, chat, "h", "B", "running")
 	d.Receipts[digest(chat+"\x00\x00start")] = receipt{Task: a}
 	check := func(want bool, items ...turnItem) {
 		t.Helper()
-		if d.ownsOriginTurn(chat, a, codexTurn{Items: items}) != want {
+		if n.ownsOriginTurn(chat, a, codexTurn{Items: items}) != want {
 			t.Fatalf("turn ownership wanted %v", want)
 		}
 	}
@@ -248,7 +249,7 @@ func TestOriginTurnRequiresTaskEvidence(t *testing.T) {
 	d.Pending = []delivery{{Thread: chat, Attempted: true, Event: envelope{ID: event, Task: a, To: "origin"}}}
 	check(true, turnItem{Type: "userMessage", ClientID: event})
 	check(false, turnItem{Type: "userMessage", Content: json.RawMessage(`[{"type":"text","text":"` + a + `"}]`)})
-	if d.ownsOriginTurn(other, a, codexTurn{Items: []turnItem{send}}) {
+	if n.ownsOriginTurn(other, a, codexTurn{Items: []turnItem{send}}) {
 		t.Fatal("other chat associated")
 	}
 }

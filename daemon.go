@@ -306,6 +306,9 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 		}
 	}
 	p.Event.Files = n.localFileRefs(p.Event.Task, p.Event.Files)
+	if err := n.prepareReport(p.Thread, &p.Event); err != nil {
+		return false, err
+	}
 	if err := n.runtime.enqueue(ctx, p); err != nil {
 		return false, err
 	}
@@ -531,7 +534,7 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			n.hostMu.Lock()
 			listening := n.lan != nil
 			n.hostMu.Unlock()
-			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true, "subagentWatch": true})
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true, "subagentWatch": true, "reportSummaries": true})
 		case r.Method == "POST" && r.URL.Path == "/quit":
 			response(w, fields{"stopping": true})
 			stop()
@@ -728,6 +731,7 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 		OriginSteer     bool
 		QueueInspection bool
 		SubagentWatch   bool
+		ReportSummaries bool
 	}
 	if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
 		return nil, err
@@ -746,6 +750,9 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 	}
 	if op == "watch" && !health.SubagentWatch {
 		return nil, fmt.Errorf("当前后台 %s 不支持独立回合通知，请重新加载新版后台", health.Version)
+	}
+	if (a.Summary != "" || a.ReportRef != "" || strings.HasPrefix(a.Task, "#")) && !health.ReportSummaries {
+		return nil, fmt.Errorf("当前后台 %s 不支持回报摘要和编号，请重新加载新版后台", health.Version)
 	}
 	if op == "send" && a.steersNewTask() {
 		// Older local daemons accept the default as a normal queued first send.

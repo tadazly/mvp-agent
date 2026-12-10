@@ -116,6 +116,8 @@ type task struct {
 	Goal                string         `json:"goal"`
 	State               string         `json:"state"`
 	Last                string         `json:"lastMessage"`
+	LastSummary         string         `json:"lastSummary,omitempty"`
+	LastReportRef       string         `json:"lastReportRef,omitempty"`
 	Updated             time.Time      `json:"updatedAt"`
 	WorkerReport        *report        `json:"workerReport,omitempty"`
 	OriginUpdates       []originUpdate `json:"originUpdates,omitempty"`
@@ -133,6 +135,7 @@ type task struct {
 
 type report struct {
 	Text          string    `json:"text"`
+	Summary       string    `json:"summary,omitempty"`
 	Updated       time.Time `json:"updatedAt"`
 	AttachmentIDs []string  `json:"attachmentIds,omitempty"`
 }
@@ -162,6 +165,7 @@ type envelope struct {
 	From               string        `json:"from"`
 	To                 string        `json:"to"`
 	Text               string        `json:"text"`
+	Summary            string        `json:"summary,omitempty"`
 	State              string        `json:"state,omitempty"`
 	Mode               string        `json:"mode,omitempty"`
 	ExpectedTurn       string        `json:"expectedTurnId,omitempty"`
@@ -172,6 +176,8 @@ type envelope struct {
 	NewTask            bool          `json:"newTask,omitempty"`
 
 	Subagent *subagentRound `json:"subagent,omitempty"` // Local notifications only.
+
+	senderName string // Receiver's own pairing label, never accepted from the network.
 }
 
 type delivery struct {

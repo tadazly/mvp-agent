@@ -25,6 +25,8 @@ type args struct {
 	Name           string    `json:"name,omitempty"`
 	Task           string    `json:"taskId,omitempty"`
 	Text           string    `json:"text,omitempty"`
+	Summary        string    `json:"summary,omitempty"`
+	ReportRef      string    `json:"reportRef,omitempty"`
 	Key            string    `json:"requestId,omitempty"`
 	To             string    `json:"to,omitempty"`
 	State          string    `json:"state,omitempty"`
@@ -128,7 +130,7 @@ func newOriginTask(id, origin, hostID, goal, state string) task {
 
 // Persist a worker lifecycle transition on both devices without waking the origin chat.
 func (d *db) reportWorkerState(t *assignment, state, text string, now time.Time) {
-	t.Task.State, t.Task.Last, t.Task.Updated = state, text, now
+	t.Task.State, t.Task.Last, t.Task.LastSummary, t.Task.Updated = state, text, "", now
 	t.Task.ReportFiles = nil
 	t.Task.Sequence++
 	d.emitMode(*t, "dispatcher", "origin", text, state, "status_only")
@@ -137,6 +139,19 @@ func (d *db) reportWorkerState(t *assignment, state, text string, now time.Time)
 func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, error) {
 	if !validID(thread) {
 		return nil, errors.New("需要调用方的真实 Codex threadId")
+	}
+	if a.ReportRef != "" {
+		if op != "status" || a.Task != "" || a.Resume || a.InspectQueue || a.WaitSeconds != 0 || a.AfterSequence != nil || a.AttachmentOffset != nil {
+			return nil, errors.New("请单独使用 status(reportRef) 读取这条回报")
+		}
+		return n.readReport(thread, a.ReportRef)
+	}
+	if strings.HasPrefix(a.Task, "#") {
+		e, err := n.readReport(thread, a.Task)
+		if err != nil {
+			return nil, err
+		}
+		a.Task = e.Task
 	}
 	d, _ := n.view()
 	switch op {
@@ -151,6 +166,17 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 	case "send":
 		if a.steersNewTask() {
 			a.Mode = "" // Explicit steer and the default share the same first-send receipt.
+		}
+		if a.Summary != "" {
+			host, ok := d.Tasks[a.Task]
+			originReport := thread == d.Host.Dispatcher && (a.To == "origin" || a.To == "" && a.Mode != "steer")
+			workerReport := thread == host.Task.Worker && (a.To == "" || a.To == "dispatcher")
+			if !ok || (!originReport && !workerReport) {
+				return nil, errAccess
+			}
+			if a.Mode == "interrupt" || !validSummary(a.Summary) {
+				return nil, errors.New("summary 用于工作方或主调度回报，请提供一行可直接使用的结论和待办（最多 280 个字符）")
+			}
 		}
 		if a.Task != "" && a.HostID != "" {
 			return nil, errors.New("已有任务已绑定主机，请仅传 taskId；hostId 用于新委托")
@@ -331,7 +357,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 				}
 				now := time.Now().UTC()
 				if from == "worker" {
-					parent.Task.WorkerReport = &report{Text: a.Text, Updated: now, AttachmentIDs: fileIDs(files)}
+					parent.Task.WorkerReport = &report{Text: a.Text, Summary: a.Summary, Updated: now, AttachmentIDs: fileIDs(files)}
 					parent.Task.Updated = now
 				}
 				if to == "origin" {
@@ -347,7 +373,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					if a.State != "" {
 						parent.Task.State = a.State
 					}
-					parent.Task.Last = a.Text
+					parent.Task.Last, parent.Task.LastSummary = a.Text, a.Summary
 					parent.Task.ReportFiles = fileIDs(files)
 					parent.Task.Updated = now
 					parent.Task.Sequence++
@@ -365,6 +391,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 				}
 				if from != "worker" || a.Mode != "status_only" {
 					p := d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode)
+					p.Event.Summary = a.Summary
 					p.ResumeWorker, p.Event.Files = resumeWorker, files
 					if a.steersOrigin() {
 						p.ReturnKey, p.Event.ExpectedTurn = key, a.Turn
@@ -522,7 +549,7 @@ func (n *node) accept(peer string, m submission) error {
 // The peer never supplies a local destination thread. Resolve it from the
 // binding committed before the originating computer first sent the task.
 func (n *node) receive(l link, e envelope) error {
-	if e.NewTask || e.Subagent != nil || !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !slices.Contains(states, e.State) ||
+	if e.NewTask || e.Subagent != nil || !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !validSummary(e.Summary) || !slices.Contains(states, e.State) ||
 		(e.Mode != "" && e.Mode != "queue" && e.Mode != "status_only" && e.Mode != "steer") || (e.ExpectedTurn != "" && (e.Mode != "steer" || !validID(e.ExpectedTurn))) {
 		return errors.New("无效的回报")
 	}
@@ -538,9 +565,20 @@ func (n *node) receive(l link, e envelope) error {
 		if err := t.registerFiles(e.Files, false, false, true); err != nil {
 			return err
 		}
+		p := delivery{Event: e, Thread: t.Origin}
+		ref := ""
+		if e.Mode != "status_only" || e.Summary != "" {
+			p.Event.ID = uuid() // One local identity for wait, steer, reconciliation and queue.
+			if e.Summary != "" {
+				if err := n.archiveReport(t.Origin, &p.Event); err != nil {
+					return err
+				}
+				ref = reportRef(p.Event.ID)
+			}
+		}
 		if e.Sequence >= t.Sequence {
 			t.State = e.State
-			t.Last = e.Text
+			t.Last, t.LastSummary, t.LastReportRef = e.Text, e.Summary, ref
 			t.ReportFiles = fileIDs(e.Files)
 			t.Updated = time.Now().UTC()
 			t.Sequence = e.Sequence
@@ -548,8 +586,6 @@ func (n *node) receive(l link, e envelope) error {
 		d.Local[t.ID] = t
 		d.Received[key] = true
 		if e.Mode != "status_only" {
-			p := delivery{Event: e, Thread: t.Origin}
-			p.Event.ID = uuid() // Keep a single local ID across steer, reconciliation and queue.
 			if e.Mode == "steer" {
 				p.Steer = &steerAttempt{RemoteID: e.ID}
 			}

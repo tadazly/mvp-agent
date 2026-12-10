@@ -370,6 +370,9 @@ func (c *codexClient) wakeWorker(ctx context.Context, id string) (bool, error) {
 }
 
 func (e envelope) message() string {
+	if e.isReport() {
+		return e.reportMessage()
+	}
 	body, _ := json.Marshal(e)
 	var header string
 	switch {
@@ -377,14 +380,10 @@ func (e envelope) message() string {
 		header = "新的独立委托，请按本条 taskId 接单。"
 	case e.To == "worker":
 		header = "本任务的工作指示。"
-	case e.From == "worker":
-		header = "本任务工作方的回报。latestOriginUpdate 是委托方最近的补充或变更。"
 	case e.From == "subagent":
 		header = "本任务的独立会话状态通知。"
 	case e.From == "service":
 		header = "工作回合状态通知。"
-	case e.To == "origin":
-		header = "委托任务回报，无需回执。"
 	default:
 		header = "委托方发来的任务要求。"
 	}
@@ -459,8 +458,22 @@ func (i turnItem) eventID() string {
 	var content []struct{ Type, Text string }
 	if json.Unmarshal(i.Content, &content) == nil {
 		for _, part := range content {
-			header, body, ok := strings.Cut(part.Text, "\n")
-			if ok && part.Type == "text" && strings.HasPrefix(header, "[mvp-agent] ") {
+			if part.Type != "text" {
+				continue
+			}
+			if !strings.HasPrefix(part.Text, "[mvp-agent] ") {
+				continue
+			}
+			if body, ok := strings.CutSuffix(part.Text, "〕"); ok {
+				const marker = " · 详情 #"
+				if i := strings.LastIndex(body, marker); i >= 0 {
+					if id := reportEventID(body[i+len(marker):]); id != "" {
+						return id
+					}
+				}
+			}
+			_, body, ok := strings.Cut(part.Text, "\n")
+			if ok {
 				var e envelope
 				if json.Unmarshal([]byte(body), &e) == nil && validID(e.ID) {
 					return e.ID

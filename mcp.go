@@ -55,7 +55,8 @@ var operations = []toolDef{
 	tool("hosts", "列出本设备已配对的主机及当前聊天的默认主机。", nil),
 	tool("pair", "用配对码添加主机，或选用已配对主机作为当前聊天的默认目标。", map[string]string{"code": "新配对时传完整配对码。", "hostId": "选择已有主机时传 hosts 中的 ID，与 code 二选一。", "name": "可选，用用户提供的名称给这台主机添加本地备注。"}),
 	tool("send", "首次派单和主调度回报默认优先 steer，无法引导时自动排队。新任务可进入主调度正在运行的回合，回报可进入委托方正在处理同一任务的回合。普通进度用 status_only，明确需要另开一轮时用 queue。", map[string]string{
-		"taskId": "新任务省略，其他消息必填。", "text": "任务或回报的正文。interrupt 时可省略。", "requestId": "本次操作的稳定标识，重试原样复用。",
+		"taskId": "新任务省略。已有任务用 taskId，也可直接用本聊天回报中的 #编号。", "text": "任务或回报正文。简短结果直接写在这里；有详细记录时配合 summary。interrupt 时可省略。", "requestId": "本次操作的稳定标识，重试原样复用。",
+		"summary":        "可选。回报正文较长时，写一句可独立处理的结论，保留待办或阻塞（单行、最多 280 个字符）。接收 Agent 直接读这句，全文按需查看。",
 		"hostId":         "可选，仅新任务可指定目标，取 hosts 中的 ID。省略时用当前聊天的默认主机。",
 		"mode":           "首次派单和主调度给 origin 的回报可省略或传 steer。queue 明确另开一轮，status_only 只更新状态，interrupt 停止指定回合。对已有任务的 worker 或 dispatcher 引导时显式传 steer。",
 		"to":             "origin、dispatcher 或 worker。首次委托到 dispatcher。主调度可用 to=origin 向原聊天引导或回报；委托方可用 to=worker 向工作聊天排队、引导或中断。",
@@ -65,7 +66,8 @@ var operations = []toolDef{
 		"files":          "要发送的本地普通文件，使用当前聊天工作目录中的绝对或相对路径。后台传输收件。",
 		"attachmentIds":  "转交本任务已校验的附件时传这些 ID，可从 status.attachments 或入站消息取得。",
 	}, "requestId"),
-	tool("status", "读取最近回报。委托方明确要在本轮等回报时，可限定等待时间，收到更新和已校验的附件就返回。", map[string]string{
+	tool("status", "按 reportRef 读取某条回报的原文和附件，或按 taskId 查询最新进展。委托方明确要在本轮等回报时可限时等待。", map[string]string{
+		"reportRef":        "仅在需要原文、附件路径或独立核验时，单独传聊天消息里的 #编号读取该条回报。摘要足够时直接处理。",
 		"attachmentOffset": "与 taskId 单独使用，从 0 起按登记顺序每页最多 16 个。大任务默认展示最近附件和当前回报的引用。完整列表按 nextAttachmentOffset 继续读取。",
 		"inspectQueue":     "任务疑似停滞时传 true 和 taskId，只读查看本机及原主机的队列积压和最近恢复记录。state 是任务的上次状态，不能证明当前有回合在运行。",
 		"taskId":           "可选，指定一个任务。", "resume": "用户希望恢复本聊天此任务的推送时传 true，并指定 taskId。缺省只读。",

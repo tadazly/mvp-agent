@@ -101,6 +101,9 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 	if err != nil {
 		return result, err
 	}
+	if a.Summary != "" && (from != "worker" || to != "dispatcher" || result.Mode != "steer" || !validSummary(a.Summary)) {
+		return result, errors.New("工作控制仅允许工作方向主调度引导时附一行回报摘要")
+	}
 	t := d.Tasks[a.Task]
 	key := digest(caller + "\x00" + a.Task + "\x00" + a.Key)
 	fp := signature(a)
@@ -162,6 +165,14 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 		})
 	}
 	result.Turn = turn
+	var e envelope
+	if result.Mode == "steer" {
+		e = envelope{ID: uuid(), Task: a.Task, From: from, To: to, Text: a.Text, Summary: a.Summary, State: t.Task.State, Mode: "steer", SentAt: time.Now().UTC()}
+		e.Files = n.localFileRefs(a.Task, files)
+		if err := n.prepareReport(thread, &e); err != nil {
+			return result, err
+		}
+	}
 	// Persist the pinned turn before calling Codex. After an ambiguous transport
 	// failure or process exit, replay returns this receipt without issuing a second control.
 	result.Status = "unconfirmed"
@@ -187,8 +198,6 @@ func (n *node) hostControl(ctx context.Context, peer, caller string, a args) (co
 		return result, err
 	}
 	if result.Mode == "steer" {
-		e := envelope{ID: uuid(), Task: a.Task, From: from, To: to, Text: a.Text, State: t.Task.State, Mode: "steer", SentAt: time.Now().UTC()}
-		e.Files = n.localFileRefs(a.Task, files)
 		err = n.runtime.steer(ctx, thread, turn, e)
 	} else {
 		err = n.runtime.call(ctx, "turn/interrupt", fields{"threadId": thread, "turnId": turn}, nil)
@@ -264,13 +273,13 @@ func (n *node) taskTurn(ctx context.Context, client *codexClient, thread, taskID
 	if err != nil {
 		return "", err
 	}
-	d, _ := n.view()
 	if origin {
-		if d.ownsOriginTurn(thread, taskID, turn) {
+		if n.ownsOriginTurn(thread, taskID, turn) {
 			return turn.ID, nil
 		}
 		return "", errors.New("当前回合未明确处理这一项委托")
 	}
+	d, _ := n.view()
 	for _, item := range turn.Items {
 		if item.Type != "userMessage" {
 			continue

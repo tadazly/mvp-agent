@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
 // Match the plugin's actual send/status calls, including a new send whose
 // task ID only exists in the local receipt. User-authored text is not proof.
-func (d db) ownsOriginTurn(thread, id string, turn codexTurn) bool {
+func (n *node) ownsOriginTurn(thread, id string, turn codexTurn) bool {
+	d, _ := n.view()
 	var bound string
 	for _, item := range turn.Items {
 		var candidate string
@@ -29,13 +31,23 @@ func (d db) ownsOriginTurn(thread, id string, turn codexTurn) bool {
 				continue
 			}
 			var a struct {
-				Task string `json:"taskId"`
-				Key  string `json:"requestId"`
+				Task      string `json:"taskId"`
+				Key       string `json:"requestId"`
+				ReportRef string `json:"reportRef"`
 			}
 			if json.Unmarshal(item.Arguments, &a) != nil {
 				continue
 			}
 			candidate = a.Task
+			if strings.HasPrefix(candidate, "#") || item.Tool == "status" && a.ReportRef != "" {
+				ref := candidate
+				if a.ReportRef != "" {
+					ref = a.ReportRef
+				}
+				if e, err := n.readReport(thread, ref); err == nil {
+					candidate = e.Task
+				}
+			}
 			if candidate == "" && item.Tool == "send" && a.Key != "" {
 				candidate = d.Receipts[digest(thread+"\x00\x00"+a.Key)].Task
 			}
@@ -164,6 +176,16 @@ func (n *node) deliverSteer(ctx context.Context, p delivery) (bool, error) {
 		// No native input has been submitted, including when a lookup fails.
 		return n.finishSteer(p, "queued", err.Error())
 	}
+	ready := t.filesReady(p.Event.Files)
+	if ready {
+		p.Event.Files = n.localFileRefs(t.ID, p.Event.Files)
+		if p.Event.NewTask && len(t.OriginUpdates) > 0 {
+			p.Event.LatestOriginUpdate = &t.OriginUpdates[len(t.OriginUpdates)-1]
+		}
+		if err := n.prepareReport(p.Thread, &p.Event); err != nil {
+			return false, err
+		}
+	}
 	var send bool
 	err = n.update(func(d *db) error {
 		i := d.pendingIndex(p.Event.ID, "")
@@ -176,16 +198,12 @@ func (n *node) deliverSteer(ctx context.Context, p delivery) (bool, error) {
 			(v.Event.To == "origin" && v.Event.Sequence < t.Sequence) || (v.Steer.Turn != "" && v.Steer.Turn != turn) {
 			return nil
 		}
-		send = t.filesReady(v.Event.Files)
+		send = ready && t.filesReady(v.Event.Files)
 		v.Steer.Turn, v.Steer.Owner, v.Steer.Sent = turn, client == &n.ownerRuntime, send
 		return nil
 	})
 	if err != nil || !send {
 		return false, err
-	}
-	p.Event.Files = n.localFileRefs(t.ID, p.Event.Files)
-	if p.Event.NewTask && len(t.OriginUpdates) > 0 {
-		p.Event.LatestOriginUpdate = &t.OriginUpdates[len(t.OriginUpdates)-1]
 	}
 	err = client.steer(ctx, p.Thread, turn, p.Event)
 	if err == nil {

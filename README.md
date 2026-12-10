@@ -40,9 +40,11 @@ codex plugin add mvp-agent@s-plugins
 
 发送回执的 `deliveryStatus` 区分了原回合已接受（`applied`）、委托端已排队（`queued`）和等待委托端处理（`pending`）。原生调用发出后如果回执不确定（`unconfirmed`），插件会核对原回合的消息记录，确认该回合已结束且未收到这条引导后再排队。重复查询沿用原来的 `requestId` 和参数。
 
+工作方和主调度可以在 `send` 中附上单行 `summary`，把结论和待办直接交给接收 Agent，完整记录放在 `text`。简短回报只填 `text` 即可。聊天中显示来源、任务前缀、回报编号和摘要。接收 Agent 可直接答复，只有需要原文或附件时才用 `status(reportRef="#编号")` 读取对应消息。在原聊天里也可以把这个编号作为 `taskId` 继续操作。每条已投递回报的详情按接收聊天保存在本机插件数据目录的 `reports/` 下。
+
 委托端支持 Codex 默认的本机 App Server 控制套接字。使用自定义套接字时，可在委托端后台的环境中将 `MVP_AGENT_CODEX_SOCKET` 设为其绝对路径。只通过私有 stdio 运行的桌面聊天无法从其他进程调用原生引导。
 
-用户希望在本轮等回报时，委托聊天可用 `status(taskId, waitSeconds=30, afterSequence=已读序号)`。即使桌面使用私有 stdio，新回报和已校验的附件也能通过这次查询返回。到期返回当前进展。一般派单可以直接结束本轮，调度需要另行通知时使用 `queue`。
+用户希望在本轮等回报时，委托聊天可用 `status(taskId, waitSeconds=30, afterSequence=已读序号)`。即使桌面使用私有 stdio，新回报和已校验的附件也能通过这次查询返回。发送方提供摘要时，等待结果的 `lastMessage` 直接给出摘要，`lastReportRef` 可用于查该条原文。到期返回当前进展。一般派单可以直接结束本轮。
 
 ### 独立回合完成通知
 
