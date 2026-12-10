@@ -106,7 +106,7 @@ func certFor(dir string) (tls.Certificate, string, error) {
 	return cert, hex.EncodeToString(sum[:]), nil
 }
 func pinned(l link) *http.Client {
-	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 20 * time.Second}).DialContext,
+	transport := &http.Transport{DialContext: peerDial(&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 20 * time.Second}),
 		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 10 * time.Second, MaxResponseHeaderBytes: 16 << 10, DisableKeepAlives: true, DisableCompression: true,
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, // Trust the certificate fingerprint supplied out of band.
 			VerifyConnection: func(c tls.ConnectionState) error {

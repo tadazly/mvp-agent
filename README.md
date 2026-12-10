@@ -88,6 +88,8 @@ Codex 桌面端和插件后台运行时，排队回报可在原聊天未选中�
 
 发布包包含 Windows x64 和 macOS Apple Silicon 的原生程序。两端都需要已登录的 Codex、可执行的 Codex CLI 和彼此可达的局域网。MCP 调用使用 Codex 提供的聊天身份。其他客户端的清单用于市场兼容，聊天委托依赖 Codex App Server。
 
+macOS 后台由当前用户的 launchd 按需启动。断开 SSH 或关闭发起聊天后，后台可继续收发任务。升级后若 `mvp-agent service status` 仍显示 0.7.1 或更早版本，等在途任务完成后运行 `mvp-agent service stop`。在 Codex 中查询已配对的主机即可启动新版并沿用原配对。
+
 `MVP_AGENT_HOME` 可指定独立数据目录，默认位于用户配置目录。`MVP_AGENT_CODEX` 可指定 Codex CLI 的可执行文件。配对码有效期十分钟；设备凭据、证书和任务数据均保存在用户机器上。
 
 ## 开发与发布

@@ -213,7 +213,7 @@ func resolvePairCode(ctx context.Context, code string) (link, error) {
 	req.Header.Set("Content-Type", "application/json")
 	// This request carries only a public lookup and fresh challenge. Authenticate
 	// the observed certificate below before sending any credential with pinned().
-	tr := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+	tr := &http.Transport{Proxy: nil, DialContext: peerDial(&net.Dialer{Timeout: 5 * time.Second}),
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}, MaxResponseHeaderBytes: 16 << 10, DisableCompression: true}
 	defer tr.CloseIdleConnections()
 	c := &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

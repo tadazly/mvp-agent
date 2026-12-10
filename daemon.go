@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sort"
@@ -696,17 +695,12 @@ func ensureNode(ctx context.Context, dir string) (endpoint, error) {
 	if err != nil {
 		return endpoint{}, err
 	}
-	cmd := exec.Command(bin, "serve")
-	background(cmd)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "MVP_AGENT_HOME="+dir)
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return endpoint{}, err
 	}
-	if err = cmd.Start(); err != nil {
+	if err = launchService(ctx, bin, []string{"serve"}, dir); err != nil {
 		return endpoint{}, err
 	}
-	go cmd.Wait()
 	var last error
 	for i := 0; i < 80 && ctx.Err() == nil; i++ {
 		if e, err := findNode(ctx, dir); err == nil {
