@@ -54,12 +54,12 @@ var operations = []toolDef{
 	}),
 	tool("hosts", "列出本设备已配对的主机及当前聊天的默认主机。", nil),
 	tool("pair", "用配对码添加主机，或选用已配对主机作为当前聊天的默认目标。", map[string]string{"code": "新配对时传完整配对码。", "hostId": "选择已有主机时传 hosts 中的 ID，与 code 二选一。", "name": "可选，用用户提供的名称给这台主机添加本地备注。"}),
-	tool("send", "由发送 Agent 按用户意图选择投递。向正在处理同一任务的聊天提供即时信息可用 steer，另开一轮用 queue，普通进度用 status_only。", map[string]string{
+	tool("send", "首次派单和主调度回报默认优先 steer，无法引导时自动排队。新任务可进入主调度正在运行的回合，回报可进入委托方正在处理同一任务的回合。普通进度用 status_only，明确需要另开一轮时用 queue。", map[string]string{
 		"taskId": "新任务省略，其他消息必填。", "text": "任务或回报的正文。interrupt 时可省略。", "requestId": "本次操作的稳定标识，重试原样复用。",
 		"hostId":         "可选，仅新任务可指定目标，取 hosts 中的 ID。省略时用当前聊天的默认主机。",
-		"mode":           "已有任务请明确选择。steer 引导同任务的当前回合；向 origin 回报时，委托端无法引导会自动排队，回执不明会自动核对。queue 等待独立处理，status_only 只更新状态，interrupt 停止指定工作回合。",
+		"mode":           "首次派单和主调度给 origin 的回报可省略或传 steer。queue 明确另开一轮，status_only 只更新状态，interrupt 停止指定回合。对已有任务的 worker 或 dispatcher 引导时显式传 steer。",
 		"to":             "origin、dispatcher 或 worker。首次委托到 dispatcher。主调度可用 to=origin 向原聊天引导或回报；委托方可用 to=worker 向工作聊天排队、引导或中断。",
-		"expectedTurnId": "可选，将 steer 或 interrupt 限定到这个回合。",
+		"expectedTurnId": "已有任务可用它将 steer 或 interrupt 限定到指定回合。首次派单省略，由主机锁定主调度回合。",
 		"state":          "调度回报给 origin 时可设 accepted、running、needs_input、paused、done、failed。",
 		"originRevision": "委托方发过补充时，调度按 status.originUpdates 核对要求后，提交 done 或 failed 时附最新 revision。",
 		"files":          "要发送的本地普通文件，使用当前聊天工作目录中的绝对或相对路径。后台传输收件。",

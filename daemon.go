@@ -128,7 +128,7 @@ func (n *node) sendOutbox(ctx context.Context, l link) {
 				continue
 			}
 			c, cancel := context.WithTimeout(ctx, 12*time.Second)
-			err := post(c, pinned(l), l.URL, "/v1/send", l.Token, m, nil)
+			err := m.submit(c, l)
 			cancel()
 			if err == nil {
 				err = n.update(func(db *db) error {
@@ -225,7 +225,7 @@ func (d *db) paused(p delivery) bool {
 }
 func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 	if p.Steer != nil {
-		return n.deliverOrigin(ctx, p)
+		return n.deliverSteer(ctx, p)
 	}
 	if p.Attempted {
 		// Once the user input and its start marker are known, follow new
@@ -450,7 +450,7 @@ func (d *db) deliveryHeads() []delivery {
 	seen := make(map[destination]bool)
 	var heads []delivery
 	for _, p := range d.Pending {
-		if p.Steer != nil {
+		if p.Steer != nil && p.Event.To == "origin" {
 			// A queued report can own the current turn until completion. A new
 			// steer for that task must still be able to reach it immediately.
 			t := d.Local[p.Event.Task]
@@ -463,6 +463,10 @@ func (d *db) deliveryHeads() []delivery {
 			continue
 		}
 		key := destination{p.Thread, p.Event.Task}
+		if p.Event.To == "dispatcher" {
+			// A first send may still be reconciling its previous dispatcher.
+			key.thread = d.Host.Dispatcher
+		}
 		if !seen[key] {
 			seen[key] = true
 			t := d.Tasks[p.Event.Task].Task
@@ -742,6 +746,10 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 	}
 	if op == "watch" && !health.SubagentWatch {
 		return nil, fmt.Errorf("当前后台 %s 不支持独立回合通知，请重新加载新版后台", health.Version)
+	}
+	if op == "send" && a.steersNewTask() {
+		// Older local daemons accept the default as a normal queued first send.
+		a.Mode = ""
 	}
 	var result any
 	err = post(ctx, localHTTP, e.URL, "/call", e.Token, command{op, thread, a}, &result)

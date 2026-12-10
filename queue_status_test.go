@@ -14,7 +14,7 @@ func TestQueueInspectionIsReadOnlyAndBoundToOriginalPeerChatAndTask(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, chat := range []string{a, b} {
-		_, err := c.send(chat, args{Text: "review", Key: "review"})
+		_, err := c.send(chat, args{Text: "review", Key: "review", Mode: "queue"})
 		must(t, err)
 	}
 	client, _ := c.view()

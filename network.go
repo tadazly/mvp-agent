@@ -154,6 +154,17 @@ func response(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)
 }
+
+// Old hosts strictly decode the JSON body and ignore URL options, so they
+// can still accept the very same new task into their normal queue.
+func (m submission) submit(ctx context.Context, l link) error {
+	route := "/v1/send"
+	if m.PreferSteer {
+		route += "?mode=steer"
+		m.PreferSteer = false
+	}
+	return post(ctx, pinned(l), l.URL, route, l.Token, m, nil)
+}
 func incoming(w http.ResponseWriter, r *http.Request, v any) bool {
 	return incomingLimit(w, r, v, 192<<10)
 }
@@ -286,6 +297,11 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 		d.retireWatches()
 		for i, p := range d.Pending {
 			if p.Event.To == "dispatcher" {
+				// A native attempt may already have reached the old dispatcher.
+				// Reconcile that exact chat before considering another delivery.
+				if p.Event.NewTask && (p.Attempted || p.Steer != nil && p.Steer.Sent) {
+					continue
+				}
 				d.Pending[i].Thread = thread
 			}
 		}
@@ -426,6 +442,7 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 		if !incoming(w, r, &m) {
 			return
 		}
+		m.PreferSteer = r.URL.Query().Get("mode") == "steer"
 		if err := n.accept(peer, m); err != nil {
 			http.Error(w, err.Error(), 409)
 			return

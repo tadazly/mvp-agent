@@ -134,10 +134,7 @@ func TestOriginSteerReport(t *testing.T) {
 	}
 	a := args{Task: taskID, Key: "return", Text: "check the preview", Mode: "steer", To: "origin", State: "needs_input", AttachmentIDs: []string{ref.ID}}
 	implicit := a
-	implicit.Mode = ""
-	if _, err := host.invoke(ctx, "send", dispatcher, implicit); err == nil {
-		t.Fatal("dispatcher report defaulted to queue")
-	}
+	implicit.Mode, implicit.To = "", ""
 	call := func(a args, want string) controlResult {
 		t.Helper()
 		v, err := host.invoke(ctx, "send", dispatcher, a)
@@ -156,11 +153,13 @@ func TestOriginSteerReport(t *testing.T) {
 	if _, err := host.invoke(ctx, "send", dispatcher, stale); err == nil {
 		t.Fatal("accepted stale terminal revision")
 	}
-	r := call(a, "applied")
+	r := call(implicit, "applied")
 	if r.Turn != turn || len(r.AttachmentIDs) != 1 || r.AttachmentIDs[0] != ref.ID {
 		t.Fatal(r)
 	}
 	call(a, "applied")
+	implicit.To = "origin"
+	call(implicit, "applied")
 	cp := a
 	cp.Text = "different"
 	if _, err := host.invoke(ctx, "send", dispatcher, cp); !errors.Is(err, errRequest) {
@@ -173,7 +172,7 @@ func TestOriginSteerReport(t *testing.T) {
 	reopened, err := openStore(host.dir)
 	must(t, err)
 	restarted := &node{store: reopened}
-	replay, err := restarted.invoke(ctx, "send", dispatcher, a)
+	replay, err := restarted.invoke(ctx, "send", dispatcher, implicit)
 	must(t, err)
 	if replay.(controlResult).Status != "applied" {
 		t.Fatal("lost durable receipt", replay)
@@ -187,6 +186,7 @@ func TestOriginSteerReport(t *testing.T) {
 	bound.Store(taskID)
 	status.Store("idle")
 	a.Key = "idle"
+	a.Mode = ""
 	call(a, "queued")
 	status.Store("active")
 	replaceTurn.Store(true)

@@ -51,14 +51,23 @@ func (d db) ownsOriginTurn(thread, id string, turn codexTurn) bool {
 	return bound == id
 }
 
-func (n *node) originTurn(ctx context.Context, t task, expected string) (*codexClient, string, error) {
-	turn, err := n.taskTurn(ctx, &n.runtime, t.Origin, t.ID, expected, true)
+func (n *node) deliveryTurn(ctx context.Context, p delivery, expected string) (*codexClient, string, error) {
+	lookup := func(client *codexClient) (string, error) {
+		if p.Event.NewTask && p.Event.To == "dispatcher" {
+			// The designated dispatcher accepts new tasks even while its
+			// current turn is working on a different task.
+			turn, err := client.activeTurn(ctx, p.Thread, expected)
+			return turn.ID, err
+		}
+		return n.taskTurn(ctx, client, p.Thread, p.Event.Task, expected, true)
+	}
+	turn, err := lookup(&n.runtime)
 	if err == nil {
 		return &n.runtime, turn, nil
 	}
 	if n.ownerRuntime.proxy {
 		if _, connectErr := n.ownerRuntime.connect(ctx); connectErr == nil {
-			turn, err = n.taskTurn(ctx, &n.ownerRuntime, t.Origin, t.ID, expected, true)
+			turn, err = lookup(&n.ownerRuntime)
 			return &n.ownerRuntime, turn, err
 		}
 	}
@@ -67,8 +76,8 @@ func (n *node) originTurn(ctx context.Context, t task, expected string) (*codexC
 
 // A native attempt is pinned on the receiving computer. A crash after Sent is
 // committed must reconcile the original event before admitting it to the queue.
-type originAttempt struct {
-	RemoteID string
+type steerAttempt struct {
+	RemoteID string `json:",omitempty"` // Only a report to the origin needs a remote acknowledgement.
 	Turn     string `json:",omitempty"`
 	Sent     bool   `json:",omitempty"`
 	Owner    bool   `json:",omitempty"`
@@ -122,26 +131,38 @@ func (n *node) steerOrigin(ctx context.Context, caller string, a args) (any, err
 	}
 }
 
-func (n *node) deliverOrigin(ctx context.Context, p delivery) (bool, error) {
-	d, _ := n.view()
-	t := d.Local[p.Event.Task]
+func (d *db) steerTarget(p delivery) (task, bool) {
+	if p.Event.To == "dispatcher" {
+		job, ok := d.Tasks[p.Event.Task]
+		return job.Task, ok && p.Event.NewTask && d.Host.Enabled && d.Host.Dispatcher == p.Thread
+	}
+	t, ok := d.Local[p.Event.Task]
+	return t, ok && t.Origin == p.Thread
+}
+
+func (n *node) deliverSteer(ctx context.Context, p delivery) (bool, error) {
 	if p.Steer.Sent {
-		return n.reconcileOrigin(ctx, p)
+		return n.reconcileSteer(ctx, p)
 	}
-	if t.NotificationsPaused {
-		return n.finishOrigin(p, "queued", "此任务已暂停通知，恢复后处理")
+	d, _ := n.view()
+	t, ok := d.steerTarget(p)
+	if !ok {
+		return false, nil
 	}
-	if p.Event.Sequence < t.Sequence {
-		return n.finishOrigin(p, "queued", "已有更新的回报，请按任务最新状态处理")
+	if d.paused(p) {
+		return n.finishSteer(p, "queued", "此任务已暂停通知，恢复后处理")
+	}
+	if p.Event.To == "origin" && p.Event.Sequence < t.Sequence {
+		return n.finishSteer(p, "queued", "已有更新的回报，请按任务最新状态处理")
 	}
 	expected := p.Steer.Turn
 	if expected == "" {
 		expected = p.Event.ExpectedTurn
 	}
-	client, turn, err := n.originTurn(ctx, t, expected)
+	client, turn, err := n.deliveryTurn(ctx, p, expected)
 	if err != nil {
 		// No native input has been submitted, including when a lookup fails.
-		return n.finishOrigin(p, "queued", err.Error())
+		return n.finishSteer(p, "queued", err.Error())
 	}
 	var send bool
 	err = n.update(func(d *db) error {
@@ -150,8 +171,9 @@ func (n *node) deliverOrigin(ctx context.Context, p delivery) (bool, error) {
 			return nil
 		}
 		v := &d.Pending[i]
-		t := d.Local[v.Event.Task]
-		if v.Steer == nil || v.Steer.Sent || t.NotificationsPaused || v.Event.Sequence < t.Sequence || (v.Steer.Turn != "" && v.Steer.Turn != turn) {
+		t, ok := d.steerTarget(*v)
+		if !ok || v.Thread != p.Thread || v.Steer == nil || v.Steer.Sent || d.paused(*v) ||
+			(v.Event.To == "origin" && v.Event.Sequence < t.Sequence) || (v.Steer.Turn != "" && v.Steer.Turn != turn) {
 			return nil
 		}
 		send = t.filesReady(v.Event.Files)
@@ -162,22 +184,25 @@ func (n *node) deliverOrigin(ctx context.Context, p delivery) (bool, error) {
 		return false, err
 	}
 	p.Event.Files = n.localFileRefs(t.ID, p.Event.Files)
+	if p.Event.NewTask && len(t.OriginUpdates) > 0 {
+		p.Event.LatestOriginUpdate = &t.OriginUpdates[len(t.OriginUpdates)-1]
+	}
 	err = client.steer(ctx, p.Thread, turn, p.Event)
 	if err == nil {
-		return n.finishOrigin(p, "applied", "")
+		return n.finishSteer(p, "applied", "")
 	}
 	var rejected *rpcFailure
 	// Invalid request, unknown method and invalid params reject the request
 	// before admission. An internal server error can follow a successful write.
 	if errors.As(err, &rejected) && (rejected.code == -32600 || rejected.code == -32601 || rejected.code == -32602) {
-		return n.finishOrigin(p, "queued", err.Error())
+		return n.finishSteer(p, "queued", err.Error())
 	}
-	return n.finishOrigin(p, "unconfirmed", "正在按原消息和回合核对 Codex 回执")
+	return n.finishSteer(p, "unconfirmed", "正在按原消息和回合核对 Codex 回执")
 }
 
 // Only a user input carrying this event proves acceptance. Absence is
 // conclusive only in the complete history of the finished, pinned turn.
-func (n *node) reconcileOrigin(ctx context.Context, p delivery) (bool, error) {
+func (n *node) reconcileSteer(ctx context.Context, p delivery) (bool, error) {
 	client := &n.runtime
 	if p.Steer.Owner {
 		client = &n.ownerRuntime
@@ -188,7 +213,7 @@ func (n *node) reconcileOrigin(ctx context.Context, p delivery) (bool, error) {
 	}
 	if err == nil && turn.Status == "interrupted" {
 		if turn.containsEvent(p.Event.ID) {
-			return n.finishOrigin(p, "applied", "已在原回合核实引导")
+			return n.finishSteer(p, "applied", "已在原回合核实引导")
 		}
 		// An independent reader can synthesize this status while the owner
 		// is still running. Re-read items after the real lifecycle ends.
@@ -203,37 +228,47 @@ func (n *node) reconcileOrigin(ctx context.Context, p delivery) (bool, error) {
 	}
 	if err == nil {
 		if turn.containsEvent(p.Event.ID) {
-			return n.finishOrigin(p, "applied", "已在原回合核实引导")
+			return n.finishSteer(p, "applied", "已在原回合核实引导")
 		}
 		switch turn.Status {
 		case "completed", "failed", "interrupted":
-			return n.finishOrigin(p, "queued", "已核实原回合结束且未收到此引导")
+			return n.finishSteer(p, "queued", "已核实原回合结束且未收到此引导")
 		}
 	}
 	if !p.Steer.Reported {
-		return n.finishOrigin(p, "unconfirmed", "等待原回合的完整记录")
+		return n.finishSteer(p, "unconfirmed", "等待原回合的完整记录")
 	}
 	return false, err
 }
 
-func (n *node) finishOrigin(p delivery, status, detail string) (bool, error) {
+func (n *node) finishSteer(p delivery, status, detail string) (bool, error) {
 	err := n.update(func(d *db) error {
 		i := d.pendingIndex(p.Event.ID, "")
-		if i < 0 || d.Pending[i].Steer == nil {
+		if i < 0 || d.Pending[i].Steer == nil || d.Pending[i].Thread != p.Thread {
 			return nil
 		}
 		v := &d.Pending[i]
-		ack := originAck{ID: v.Steer.RemoteID, Turn: v.Steer.Turn, Status: status, Detail: fmt.Sprintf("%.380s", detail)}
-		key := receivedKey(d.Local[v.Event.Task].HostID, ack.ID)
-		if d.OriginAcks == nil {
-			d.OriginAcks = map[string]originAck{}
+		if v.Event.To == "origin" {
+			ack := originAck{ID: v.Steer.RemoteID, Turn: v.Steer.Turn, Status: status, Detail: fmt.Sprintf("%.380s", detail)}
+			key := receivedKey(d.Local[v.Event.Task].HostID, ack.ID)
+			if d.OriginAcks == nil {
+				d.OriginAcks = map[string]originAck{}
+			}
+			d.OriginAcks[key] = ack
 		}
-		d.OriginAcks[key] = ack
 		switch status {
 		case "queued":
 			v.Event.Mode, v.Event.ExpectedTurn, v.Steer = "queue", "", nil
+			if v.Event.NewTask {
+				v.Thread = d.Host.Dispatcher
+			}
 		case "applied":
-			d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
+			if v.Event.NewTask {
+				// Preserve ordering of later updates for the same task.
+				v.Attempted, v.Admitted, v.ObservedTurn, v.Steer = true, true, v.Steer.Turn, nil
+			} else {
+				d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
+			}
 		case "unconfirmed":
 			v.Steer.Reported = true
 		}

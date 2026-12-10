@@ -60,6 +60,35 @@ func TestSenderSelectsSilentOrQueuedReturn(t *testing.T) {
 	}
 }
 
+func TestOmittedReturnModeReplaysLegacyQueueReceipt(t *testing.T) {
+	host, _, dispatcher, l := pairTest(t)
+	taskID := uuid()
+	must(t, host.update(func(d *db) error {
+		d.Tasks[taskID] = assignment{Task: newTask(taskID, uuid(), "test task", "running"), Peer: digest(l.Token)}
+		return nil
+	}))
+	a := args{Task: taskID, Text: "existing report", Key: "legacy"}
+	_, err := host.send(dispatcher, a) // Previously accepted without an explicit mode.
+	must(t, err)
+	replay := func() {
+		t.Helper()
+		result, err := host.invoke(context.Background(), "send", dispatcher, a)
+		must(t, err)
+		d, _ := host.view()
+		if result.(controlResult).Status != "queued" || len(d.Pending) != 1 || d.Tasks[taskID].Task.Sequence != 1 {
+			t.Fatal("legacy retry changed the original delivery", result)
+		}
+	}
+	replay()
+	must(t, host.update(func(d *db) error {
+		key := digest(dispatcher + "\x00" + taskID + "\x00" + a.Key)
+		d.Receipts[digest(dispatcher+"\x00"+a.Key)] = d.Receipts[key]
+		delete(d.Receipts, key)
+		return nil
+	}))
+	replay()
+}
+
 // Only the Codex boundary is simulated here. Pairing, HTTPS control, durable
 // receipts and sender/worker routing use their normal implementations.
 func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {

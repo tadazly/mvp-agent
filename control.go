@@ -241,39 +241,44 @@ func (n *node) activeTaskTurn(ctx context.Context, thread, taskID, expected stri
 	return n.taskTurn(ctx, &n.runtime, thread, taskID, expected, false)
 }
 
-func (n *node) taskTurn(ctx context.Context, client *codexClient, thread, taskID, expected string, origin bool) (string, error) {
+func (client *codexClient) activeTurn(ctx context.Context, thread, expected string) (codexTurn, error) {
 	info, err := client.info(ctx, thread)
 	if err != nil {
-		return "", err
+		return codexTurn{}, err
 	}
 	if info.Status.Type != "active" {
-		if origin && info.Status.Type == "notLoaded" {
-			return "", errors.New("当前连接未持有该委托聊天的活动回合")
-		}
-		return "", fmt.Errorf("当前连接未持有该聊天的活动回合（%s）", info.Status.Type)
+		return codexTurn{}, fmt.Errorf("当前连接未持有该聊天的活动回合（%s）", info.Status.Type)
 	}
 	page, _, err := client.turns(ctx, thread, "", 1)
 	if err != nil {
-		return "", err
+		return codexTurn{}, err
 	}
 	if len(page) != 1 || page[0].Status != "inProgress" || !validID(page[0].ID) || expected != "" && page[0].ID != expected {
-		return "", errors.New("指定的工作回合已结束或已变更")
+		return codexTurn{}, errors.New("指定的工作回合已结束或已变更")
+	}
+	return page[0], nil
+}
+
+func (n *node) taskTurn(ctx context.Context, client *codexClient, thread, taskID, expected string, origin bool) (string, error) {
+	turn, err := client.activeTurn(ctx, thread, expected)
+	if err != nil {
+		return "", err
 	}
 	d, _ := n.view()
 	if origin {
-		if d.ownsOriginTurn(thread, taskID, page[0]) {
-			return page[0].ID, nil
+		if d.ownsOriginTurn(thread, taskID, turn) {
+			return turn.ID, nil
 		}
 		return "", errors.New("当前回合未明确处理这一项委托")
 	}
-	for _, item := range page[0].Items {
+	for _, item := range turn.Items {
 		if item.Type != "userMessage" {
 			continue
 		}
 		id := item.eventID()
 		for _, p := range d.Pending {
 			if p.Attempted && p.Thread == thread && p.Event.Task == taskID && (p.Event.ID == id || p.Event.ID == item.ClientID) {
-				return page[0].ID, nil
+				return turn.ID, nil
 			}
 		}
 		break // The input that started the turn establishes task ownership.

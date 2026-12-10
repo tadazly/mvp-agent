@@ -13,7 +13,7 @@ description: 在局域网内把当前 Codex 聊天设为主调度、接单待命
 
 用户要求管理共享权限时，在绑定的主调度聊天用 `host(listPeers=true)` 查看设备、来源和拒绝计数。按用户指定的来源用 `host(allowFrom=[...])` 限制访问。撤销时核对设备的 `peerId` 后调用 `host(revokePeerId=...)`。委托方用 `hosts` 可看到自己在各主机对应的设备 ID。
 
-首次派单进入调度队列。已有任务由发送 Agent 根据用户意图明确选择 `mode`。主调度向正在处理该任务的委托方回传截图、回答或阻塞原因，可用 `send(to=origin, mode=steer)`，同时传 `state` 和 `attachmentIds`。委托方从已验证的本机路径读取附件。需要独立通知时用 `queue`。
+首次用 `send(requestId, text)` 派单，主机优先将新单送入已绑定主调度的当前回合。主调度收到「新的独立委托」时按该条 taskId 单独接单，可以在处理其他任务时派发这张新单。主调度用 `send(taskId, to=origin, requestId, text)` 回传结果、截图、问题或阻塞时，插件优先引导委托方正在处理同一任务的回合。两者都可省略 `mode`，无法引导时自动排队。回报可带 `state` 和 `attachmentIds`。普通进度用 `mode=status_only`，明确需要另开一轮时用 `mode=queue`。委托方从已验证的本机路径读取附件。
 
 用户明确说要在本轮等结果，可用 `status(taskId, waitSeconds, afterSequence)` 等待最多 30 秒，已读序号取上一次的 `reportSequence`，首次可省略。它也适用于私有 stdio 桌面会话。到期根据用户给的时间说明当前进度，普通派单无需持续等待。
 

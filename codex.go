@@ -373,6 +373,8 @@ func (e envelope) message() string {
 	body, _ := json.Marshal(e)
 	var header string
 	switch {
+	case e.NewTask && e.From == "origin" && e.To == "dispatcher":
+		header = "新的独立委托，请按本条 taskId 接单。"
 	case e.To == "worker":
 		header = "本任务的工作指示。"
 	case e.From == "worker":

@@ -216,7 +216,7 @@ func TestSupersededTurnDoesNotReplayUnconfirmedSteer(t *testing.T) {
 	n := testNode(t)
 	thread, id, old, next := uuid(), uuid(), uuid(), uuid()
 	p := delivery{Thread: thread, Event: envelope{ID: uuid(), Task: id, To: "origin", Mode: "steer"},
-		Steer: &originAttempt{RemoteID: uuid(), Turn: old, Sent: true}}
+		Steer: &steerAttempt{RemoteID: uuid(), Turn: old, Sent: true}}
 	must(t, n.update(func(d *db) error {
 		d.Local[id] = newOriginTask(id, thread, "host", "goal", "running")
 		d.Pending = []delivery{p}
