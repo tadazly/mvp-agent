@@ -51,12 +51,8 @@ type args struct {
 	fileStage    bool
 	fileSteer    bool
 	resolvedHost string // Chosen before taking attachment snapshots.
-}
-
-func (a args) steersOrigin() bool { return a.Mode == "steer" && a.To == "origin" }
-
-func (a args) steersNewTask() bool {
-	return a.Task == "" && (a.To == "" || a.To == "dispatcher") && (a.Mode == "" || a.Mode == "steer")
+	peer         string // Set only after authenticating a host control request.
+	control      bool   // Legacy control endpoint uses worker as its default target.
 }
 
 type node struct {
@@ -88,7 +84,7 @@ func signature(v any) string  { b, _ := json.Marshal(v); return digest(string(b)
 var errAccess = errors.New("当前聊天无权访问此任务")
 var errRequest = errors.New("同一个 requestId 已用于不同内容")
 
-const returnNotice = "本次委托操作已保存。主调度回报默认优先送入本聊天正在处理该任务的回合，无法引导时自动排队。"
+const returnNotice = "本次委托操作已保存。消息默认优先引导目标聊天的当前回合，无法引导时自动排队。"
 
 const workNotice = "本任务已绑定独立工作会话。"
 
@@ -164,42 +160,34 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 	case "watch":
 		return n.watch(ctx, thread, a)
 	case "send":
-		if a.steersNewTask() {
-			a.Mode = "" // Explicit steer and the default share the same first-send receipt.
-		}
-		if a.Summary != "" {
-			host, ok := d.Tasks[a.Task]
-			originReport := thread == d.Host.Dispatcher && (a.To == "origin" || a.To == "" && a.Mode != "steer")
-			workerReport := thread == host.Task.Worker && (a.To == "" || a.To == "dispatcher")
-			if !ok || (!originReport && !workerReport) {
-				return nil, errAccess
-			}
-			if a.Mode == "interrupt" || !validSummary(a.Summary) {
-				return nil, errors.New("summary 用于工作方或主调度回报，请提供一行可直接使用的结论和待办（最多 280 个字符）")
-			}
-		}
 		if a.Task != "" && a.HostID != "" {
 			return nil, errors.New("已有任务已绑定主机，请仅传 taskId；hostId 用于新委托")
 		}
-		if _, hosted := d.Tasks[a.Task]; hosted && thread == d.Host.Dispatcher && (a.To == "" || a.To == "origin") && a.Mode == "" {
-			// Omitted modes used to mean queue. Only an exact, already
-			// accepted legacy request keeps that meaning across an upgrade.
-			fp := signature(a)
-			if d.Receipts[digest(thread+"\x00"+a.Task+"\x00"+a.Key)].Fingerprint != fp &&
-				d.Receipts[digest(thread+"\x00"+a.Key)].Fingerprint != fp {
-				a.To, a.Mode = "origin", "steer"
-			}
-		}
-		if a.steersOrigin() {
-			return n.steerOrigin(ctx, thread, a)
-		}
-		if len(a.Files)+len(a.AttachmentIDs) > 0 {
-			return n.sendAttachments(ctx, thread, a)
-		}
-		if a.Mode == "steer" || a.Mode == "interrupt" || a.To == "worker" {
+		if a.Mode == "interrupt" {
 			return n.control(ctx, thread, a)
 		}
-		return n.send(thread, a)
+		// Accepted requests keep their original fingerprint and delivery on
+		// upgrade. Every new send uses the same default, independently of task age.
+		fp := signature(a)
+		key := digest(thread + "\x00" + a.Task + "\x00" + a.Key)
+		if plan, exists := d.FileSteers[key]; exists {
+			if plan.Fingerprint != fp {
+				return nil, errRequest
+			}
+			return n.steerFiles(ctx, thread, a)
+		}
+		if d.Receipts[key].Fingerprint != fp && d.Receipts[digest(thread+"\x00"+a.Key)].Fingerprint != fp {
+			if a.Mode == "" {
+				a.Mode = "steer"
+			}
+			if a.To == "" {
+				a.To = "dispatcher"
+				if _, hosted := d.Tasks[a.Task]; hosted && thread == d.Host.Dispatcher {
+					a.To = "origin"
+				}
+			}
+		}
+		return n.sendMessage(ctx, thread, a)
 	case "status":
 		if a.AttachmentOffset != nil && (*a.AttachmentOffset < 0 || !validID(a.Task) || a.Resume || a.InspectQueue || a.WaitSeconds != 0 || a.AfterSequence != nil) {
 			return nil, errors.New("附件分页需要 taskId 和非负 attachmentOffset，请单独查询")
@@ -268,23 +256,24 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 		n.controlMu.Lock()
 		defer n.controlMu.Unlock()
 	}
-	if a.steersNewTask() && a.Turn != "" {
-		return nil, errors.New("首次派单由接单主机锁定主调度回合，请省略 expectedTurnId")
-	}
-	if !a.steersOrigin() && (a.Mode != "" && a.Mode != "queue" && a.Mode != "status_only" || a.Turn != "") {
+	if !slices.Contains([]string{"", "steer", "queue", "status_only"}, a.Mode) ||
+		a.Turn != "" && (a.Mode != "steer" || !validID(a.Turn)) || a.Resume {
 		return nil, errors.New("此投递方式或 expectedTurnId 不适用于排队和状态更新")
+	}
+	if !validSummary(a.Summary) {
+		return nil, errors.New("summary 应为一行可直接使用的结论和待办，最多 280 个字符")
 	}
 	if !validText(a.Text) || len(a.Key) == 0 || len(a.Key) > 160 {
 		return nil, errors.New("send 需要 text（最多 32 KiB）和稳定的 requestId（最多 160 字节）")
 	}
-	if a.Task != "" && !validID(a.Task) {
+	if a.Task != "" && !validID(a.Task) || a.Task == "" && a.Summary != "" {
 		return nil, errors.New("无效的 taskId")
 	}
 	var result string
 	err := n.update(func(d *db) error {
 		key := digest(thread + "\x00" + a.Task + "\x00" + a.Key)
 		fp := signature(a)
-		if _, reserved := d.FileSteers[key]; reserved {
+		if _, reserved := d.FileSteers[key]; reserved && !a.fileSteer {
 			return errRequest
 		}
 		// Earlier snapshots scoped keys to the entire caller conversation.
@@ -302,13 +291,16 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 			result = old.Task
 			return nil
 		}
-		if a.steersOrigin() && (!d.Host.Enabled || thread != d.Host.Dispatcher || !d.Peers[d.Tasks[a.Task].Peer]) {
+		if a.Mode == "steer" && a.To == "origin" && (!d.Host.Enabled || thread != d.Host.Dispatcher || !d.Peers[d.Tasks[a.Task].Peer]) {
 			return errAccess
 		}
 		if a.Task != "" {
-			if parent, ok := d.Tasks[a.Task]; ok && (thread == d.Host.Dispatcher || thread == parent.Task.Worker) {
+			if parent, ok := d.Tasks[a.Task]; ok && (thread == d.Host.Dispatcher || thread == parent.Task.Worker || a.peer != "") {
 				if !d.Host.Enabled {
 					return errors.New("主调度已停止共享")
+				}
+				if a.peer != "" && (!d.Peers[a.peer] || parent.Peer != a.peer || parent.Task.Origin != thread) {
+					return errAccess
 				}
 				if a.fileStage {
 					result = a.Task
@@ -320,7 +312,13 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					return nil
 				}
 				from, to := "dispatcher", a.To
-				if thread == parent.Task.Worker {
+				if a.control {
+					var err error
+					from, to, _, err = d.controlTarget(a.peer, thread, a)
+					if err != nil {
+						return err
+					}
+				} else if thread == parent.Task.Worker {
 					from = "worker"
 					if to == "" {
 						to = "dispatcher"
@@ -333,6 +331,9 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					to = "origin"
 				}
 				if from == "dispatcher" && to != "worker" && to != "origin" {
+					return errAccess
+				}
+				if a.Summary != "" && !(envelope{From: from, To: to}).isReport() {
 					return errAccess
 				}
 				if to == "worker" && parent.Task.Worker == "" {
@@ -356,6 +357,15 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					}
 				}
 				now := time.Now().UTC()
+				var revision int
+				if from == "origin" {
+					status := "queued"
+					if a.Mode == "steer" {
+						status = "pending"
+					}
+					revision = parent.Task.addOriginUpdate(a.Text, status)
+					parent.Task.Updated = now
+				}
 				if from == "worker" {
 					parent.Task.WorkerReport = &report{Text: a.Text, Summary: a.Summary, Updated: now, AttachmentIDs: fileIDs(files)}
 					parent.Task.Updated = now
@@ -393,9 +403,13 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					p := d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode)
 					p.Event.Summary = a.Summary
 					p.ResumeWorker, p.Event.Files = resumeWorker, files
-					if a.steersOrigin() {
+					p.OriginRevision = revision
+					if a.Mode == "steer" {
 						p.ReturnKey, p.Event.ExpectedTurn = key, a.Turn
-						d.rememberControl(key, fp, controlResult{Task: a.Task, Status: "pending", Detail: "已保存，等待委托端投递回执"})
+						if p.Thread != "" {
+							p.Steer = &steerAttempt{}
+						}
+						d.rememberControl(key, fp, controlResult{Task: a.Task, Status: "pending", Detail: "已保存，等待目标聊天投递回执"})
 					}
 				}
 				result = a.Task
@@ -411,7 +425,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 		if err != nil {
 			return err
 		}
-		if a.State != "" || (a.To != "" && a.To != "dispatcher" && !(len(files) > 0 && a.Task != "" && a.To == "worker" && a.Mode != "status_only")) ||
+		if a.State != "" || a.Summary != "" || (a.To != "" && a.To != "dispatcher" && !(a.Task != "" && a.To == "worker" && a.Mode != "status_only")) ||
 			(a.Mode == "status_only" && (len(files) == 0 || a.Task == "")) {
 			return errAccess
 		}
@@ -448,9 +462,8 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 		if a.To == "worker" {
 			dest = a.To
 		}
-		preferSteer := a.steersNewTask()
-		d.Outbox = append(d.Outbox, submission{ID: uuid(), Task: result, Origin: thread, Text: a.Text, New: a.Task == "", Files: files, Silent: a.Mode == "status_only", To: dest, PreferSteer: preferSteer})
-		d.Receipts[key] = receipt{Task: result, Fingerprint: fp, Files: fileIDs(files), FirstSteer: preferSteer}
+		d.Outbox = append(d.Outbox, submission{ID: uuid(), Task: result, Origin: thread, Text: a.Text, New: a.Task == "", Files: files, Silent: a.Mode == "status_only", To: dest, PreferSteer: a.Mode == "steer", ExpectedTurn: a.Turn, RequestID: a.Key})
+		d.Receipts[key] = receipt{Task: result, Fingerprint: fp, Files: fileIDs(files)}
 		return nil
 	})
 	if err != nil {
@@ -464,8 +477,11 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 	d, _ := n.view()
 	rec := d.Receipts[digest(thread+"\x00"+a.Task+"\x00"+a.Key)]
 	response.AttachmentIDs = rec.Files
-	if rec.FirstSteer {
+	if a.Mode == "steer" {
 		response.Mode, response.Status = "steer", "submitted"
+		if decision, ok := d.Controls[digest(thread+"\x00"+a.Task+"\x00"+a.Key)]; ok {
+			response.Status, response.Turn, response.Detail = decision.Status, decision.Turn, decision.Detail
+		}
 	}
 	if t, ok := d.Local[result]; ok && t.Origin == thread {
 		response.HostID = t.HostID
@@ -479,13 +495,14 @@ func (n *node) accept(peer string, m submission) error {
 	if !validID(m.ID) || !validID(m.Task) || strings.ToLower(m.Task) != m.Task || !validID(m.Origin) || !validText(m.Text) {
 		return errors.New("无效的委托消息")
 	}
-	if m.PreferSteer && !m.New || (m.Silent || m.To != "") && (m.New || len(m.Files) == 0) || m.To != "" && (m.To != "worker" || m.Silent) {
+	if m.ExpectedTurn != "" && (!m.PreferSteer || !validID(m.ExpectedTurn)) ||
+		(m.Silent || m.To != "") && (m.New || len(m.Files) == 0) || m.To != "" && (m.To != "worker" || m.Silent) {
 		return errAccess
 	}
 	// A retry after a host upgrade must recognize an admission made by an
 	// older host that ignored the delivery preference on the same URL.
-	preferSteer := m.PreferSteer
-	m.PreferSteer = false
+	preferSteer, expectedTurn := m.PreferSteer, m.ExpectedTurn
+	m.PreferSteer, m.ExpectedTurn, m.RequestID = false, "", ""
 	return n.update(func(d *db) error {
 		if !d.Host.Enabled || !d.Peers[peer] {
 			return errAccess
@@ -499,6 +516,7 @@ func (n *node) accept(peer string, m submission) error {
 			return nil
 		}
 		t, ok := d.Tasks[m.Task]
+		var revision int
 		if m.New {
 			if ok {
 				return errors.New("taskId 已存在")
@@ -514,7 +532,11 @@ func (n *node) accept(peer string, m submission) error {
 		} else if !ok || t.Peer != peer || t.Task.Origin != m.Origin {
 			return errAccess
 		} else if !m.Silent {
-			t.Task.addOriginUpdate(m.Text, "queued")
+			status := "queued"
+			if preferSteer {
+				status = "pending"
+			}
+			revision = t.Task.addOriginUpdate(m.Text, status)
 		}
 		if err := t.Task.registerFiles(m.Files, true, false, false); err != nil {
 			return err
@@ -530,8 +552,10 @@ func (n *node) accept(peer string, m submission) error {
 			p := d.emit(t, "origin", to, m.Text, t.Task.State)
 			p.Event.NewTask = m.New
 			p.Event.Files = m.Files
+			p.OriginRevision = revision
 			if preferSteer {
 				p.Event.Mode, p.Steer = "steer", &steerAttempt{}
+				p.Event.ExpectedTurn = expectedTurn
 			}
 			if to == "worker" {
 				p.ResumeWorker, t.WorkerPaused = t.WorkerPaused, false

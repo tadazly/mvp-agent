@@ -50,12 +50,7 @@ func TestReportSummaryAndExactDetails(t *testing.T) {
 		if _, err := restarted.invoke(ctx, "status", uuid(), a); !errors.Is(err, errAccess) {
 			t.Fatal("unrelated chat read a report", err)
 		}
-		raw, err := json.Marshal(a)
-		must(t, err)
-		item := turnItem{Type: "mcpToolCall", Server: "mvp-agent", Tool: "status", Status: "completed", Arguments: raw}
-		if !restarted.ownsOriginTurn(chat, taskID, codexTurn{Items: []turnItem{item}}) {
-			t.Fatal("lookup did not associate the origin turn")
-		}
+
 	}
 	if _, err := restarted.invoke(ctx, "status", chat, args{ReportRef: ref, Resume: true}); err == nil {
 		t.Fatal("detail lookup accepted a state change")

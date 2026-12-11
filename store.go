@@ -181,33 +181,35 @@ type envelope struct {
 }
 
 type delivery struct {
-	Event        envelope
-	Attempted    bool
-	Admitted     bool
-	ObservedTurn string        `json:",omitempty"` // Matched to a user input, not proof of execution.
-	ResumeWorker bool          `json:",omitempty"`
-	Thread       string        // Set for a local Codex queue.
-	Peer         string        // Set for a return to a paired computer.
-	ReturnKey    string        `json:",omitempty"` // Host receipt for a requested origin steer.
-	Steer        *steerAttempt `json:",omitempty"` // Receiver's durable native attempt.
+	Event          envelope
+	Attempted      bool
+	Admitted       bool
+	ObservedTurn   string        `json:",omitempty"` // Matched to a user input, not proof of execution.
+	ResumeWorker   bool          `json:",omitempty"`
+	Thread         string        // Set for a local Codex queue.
+	Peer           string        // Set for a return to a paired computer.
+	ReturnKey      string        `json:",omitempty"` // Sender's receipt for a requested steer.
+	Steer          *steerAttempt `json:",omitempty"` // Receiver's durable native attempt.
+	OriginRevision int           `json:",omitempty"`
 }
 
 type submission struct {
-	ID          string    `json:"messageId"`
-	Task        string    `json:"taskId"`
-	Origin      string    `json:"originThreadId"`
-	Text        string    `json:"text"`
-	New         bool      `json:"newTask,omitempty"`
-	Files       []fileRef `json:"attachments,omitempty"`
-	Silent      bool      `json:"silent,omitempty"`
-	To          string    `json:"to,omitempty"`
-	PreferSteer bool      `json:"preferSteer,omitempty"` // Local outbox only, negotiated via the submission URL.
+	ID           string    `json:"messageId"`
+	Task         string    `json:"taskId"`
+	Origin       string    `json:"originThreadId"`
+	Text         string    `json:"text"`
+	New          bool      `json:"newTask,omitempty"`
+	Files        []fileRef `json:"attachments,omitempty"`
+	Silent       bool      `json:"silent,omitempty"`
+	To           string    `json:"to,omitempty"`
+	PreferSteer  bool      `json:"preferSteer,omitempty"`    // Local outbox only, negotiated via the submission URL.
+	ExpectedTurn string    `json:"expectedTurnId,omitempty"` // Local outbox only, negotiated via the submission URL.
+	RequestID    string    `json:"requestId,omitempty"`      // Local outbox only, preserves existing control receipts.
 }
 
 type receipt struct {
 	Task, Fingerprint string
 	Files             []string `json:",omitempty"`
-	FirstSteer        bool     `json:",omitempty"` // Omitted by previously queued first sends.
 }
 type controlReceipt struct {
 	Fingerprint string

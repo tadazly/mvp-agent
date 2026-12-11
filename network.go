@@ -158,11 +158,45 @@ func response(w http.ResponseWriter, v any) {
 // Old hosts strictly decode the JSON body and ignore URL options, so they
 // can still accept the very same new task into their normal queue.
 func (m submission) submit(ctx context.Context, l link) error {
+	// Existing text controls retain their established endpoint and request ID.
+	// Both endpoints feed the same durable delivery path on an upgraded host.
+	if !m.New && len(m.Files) == 0 && m.RequestID != "" && (m.PreferSteer || m.To == "worker") {
+		a := args{Task: m.Task, Key: m.RequestID, Text: m.Text, To: m.To, Mode: "queue", Turn: m.ExpectedTurn}
+		if a.To == "" {
+			a.To = "dispatcher"
+		}
+		if m.PreferSteer {
+			a.Mode = "steer"
+		}
+		var result controlResult
+		if err := post(ctx, pinned(l), l.URL, "/v1/control", l.Token, controlRequest{m.Origin, a}, &result); err != nil {
+			return err
+		}
+		if result.Status != "unavailable" {
+			return nil
+		}
+		if result.Turn != "" {
+			return errors.New("旧主机的引导回执需核实，原请求保留待重试")
+		}
+		// An older host can reject before attempting a native call. Queue the
+		// same content only after that definite no-write result.
+		if a.To == "worker" {
+			a.Mode, a.Turn, a.Key = "queue", "", "queue/"+digest(a.Key)
+			return post(ctx, pinned(l), l.URL, "/v1/control", l.Token, controlRequest{m.Origin, a}, nil)
+		}
+		// The old control endpoint only queues worker messages.
+		m.PreferSteer = false
+	}
+	m.RequestID = ""
 	route := "/v1/send"
 	if m.PreferSteer {
 		route += "?mode=steer"
+		if m.ExpectedTurn != "" {
+			route += "&expectedTurnId=" + m.ExpectedTurn
+		}
 		m.PreferSteer = false
 	}
+	m.ExpectedTurn = ""
 	return post(ctx, pinned(l), l.URL, route, l.Token, m, nil)
 }
 func incoming(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -299,7 +333,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 			if p.Event.To == "dispatcher" {
 				// A native attempt may already have reached the old dispatcher.
 				// Reconcile that exact chat before considering another delivery.
-				if p.Event.NewTask && (p.Attempted || p.Steer != nil && p.Steer.Sent) {
+				if p.Attempted || p.Steer != nil && p.Steer.Sent {
 					continue
 				}
 				d.Pending[i].Thread = thread
@@ -443,6 +477,7 @@ func (n *node) serveLAN(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.PreferSteer = r.URL.Query().Get("mode") == "steer"
+		m.ExpectedTurn = r.URL.Query().Get("expectedTurnId")
 		if err := n.accept(peer, m); err != nil {
 			http.Error(w, err.Error(), 409)
 			return

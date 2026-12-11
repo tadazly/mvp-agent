@@ -453,11 +453,11 @@ func (d *db) deliveryHeads() []delivery {
 	seen := make(map[destination]bool)
 	var heads []delivery
 	for _, p := range d.Pending {
-		if p.Steer != nil && p.Event.To == "origin" {
-			// A queued report can own the current turn until completion. A new
-			// steer for that task must still be able to reach it immediately.
-			t := d.Local[p.Event.Task]
-			if p.Steer.Turn == "" || p.Steer.Sent || t.NotificationsPaused || p.Event.Sequence < t.Sequence || t.filesReady(p.Event.Files) {
+		if p.Steer != nil {
+			// An earlier admitted message can still be running. Any new steer
+			// must reach that turn without waiting for the admitted input to finish.
+			t, allowed := d.steerTarget(p)
+			if p.Steer.Sent || allowed && (p.Steer.Turn == "" || d.paused(p) || t.filesReady(p.Event.Files)) {
 				heads = append(heads, p)
 			}
 			continue
@@ -467,7 +467,7 @@ func (d *db) deliveryHeads() []delivery {
 		}
 		key := destination{p.Thread, p.Event.Task}
 		if p.Event.To == "dispatcher" {
-			// A first send may still be reconciling its previous dispatcher.
+			// An admitted message may still belong to the previous dispatcher.
 			key.thread = d.Host.Dispatcher
 		}
 		if !seen[key] {
@@ -754,7 +754,7 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 	if (a.Summary != "" || a.ReportRef != "" || strings.HasPrefix(a.Task, "#")) && !health.ReportSummaries {
 		return nil, fmt.Errorf("当前后台 %s 不支持回报摘要和编号，请重新加载新版后台", health.Version)
 	}
-	if op == "send" && a.steersNewTask() {
+	if op == "send" && a.Task == "" && a.Mode == "steer" {
 		// Older local daemons accept the default as a normal queued first send.
 		a.Mode = ""
 	}

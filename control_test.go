@@ -37,7 +37,7 @@ func TestSenderSelectsSilentOrQueuedReturn(t *testing.T) {
 		t.Fatal("silent progress woke the dispatcher or an old retry replaced the latest report")
 	}
 	send(worker, "decision requested", "queue", "question")
-	send(worker, "details available", "", "legacy")
+	send(worker, "details available", "queue", "next")
 	send(hub, "input received", "status_only", "progress")
 	d, _ = h.view()
 	first := d.Pending[2].Event
@@ -45,7 +45,7 @@ func TestSenderSelectsSilentOrQueuedReturn(t *testing.T) {
 	send(hub, "confirmation needed", "queue", "ask")
 	d, _ = h.view()
 	if len(d.Pending) != 3 || d.Pending[0].Thread != hub || d.Pending[1].Thread != hub {
-		t.Fatal("explicit or legacy queue delivery lost")
+		t.Fatal("explicit queue delivery lost")
 	}
 	last := d.Pending[2].Event
 	must(t, c.receive(l, last))
@@ -92,7 +92,7 @@ func TestOmittedReturnModeReplaysLegacyQueueReceipt(t *testing.T) {
 // Only the Codex boundary is simulated here. Pairing, HTTPS control, durable
 // receipts and sender/worker routing use their normal implementations.
 func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
-	h, c, _, l := pairTest(t)
+	h, c, dispatcher, l := pairTest(t)
 	id, origin, worker, turn, event := uuid(), uuid(), uuid(), uuid(), uuid()
 	must(t, h.update(func(d *db) error {
 		v := newTask(id, origin, "waiting for input", "running")
@@ -130,7 +130,7 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 			case "thread/turns/list":
 				out = fields{"data": []fields{{"id": turn, "status": "inProgress", "items": []fields{{"type": "userMessage", "clientId": startID}}}}}
 			case "turn/steer":
-				if r.Params["expectedTurnId"] != turn || r.Params["threadId"] != worker {
+				if r.Params["expectedTurnId"] != turn || (r.Params["threadId"] != worker && r.Params["threadId"] != dispatcher) {
 					t.Error("steer target changed")
 				}
 				mutations.Add(1)
@@ -155,9 +155,22 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 		t.Helper()
 		v, err := c.invoke(context.Background(), "send", origin, a)
 		must(t, err)
-		return v.(controlResult)
+		r := v.(controlResult)
+		if a.Mode != "interrupt" {
+			d, _ := c.view()
+			for _, m := range d.Outbox {
+				if m.RequestID == a.Key {
+					must(t, m.submit(context.Background(), l))
+				}
+			}
+			hosted, _ := h.view()
+			if rec, ok := hosted.Controls[digest(origin+"\x00"+id+"\x00"+a.Key)]; ok {
+				r.Status, r.Turn = rec.Status, rec.Turn
+			}
+		}
+		return r
 	}
-	a := args{Task: id, Key: "amend", Text: "revised scope", Mode: "steer"}
+	a := args{Task: id, Key: "amend", Text: "revised scope", Mode: "steer", To: "worker"}
 	if r := call(a); r.Status != "applied" || r.Turn != turn {
 		t.Fatal(r)
 	}
@@ -173,12 +186,12 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 		t.Fatal("closed using an obsolete scope")
 	}
 	a.Key, a.Turn = "old", uuid()
-	if r := call(a); r.Status != "unavailable" {
-		t.Fatal("stale turn", r)
+	if r := call(a); r.Status != "queued" {
+		t.Fatal("stale turn did not fall back", r)
 	}
 	a.Key, a.Turn, a.To = "other", "", "dispatcher"
-	if r := call(a); r.Status != "unavailable" {
-		t.Fatal("shared dispatcher belonged to another turn", r)
+	if r := call(a); r.Status != "applied" {
+		t.Fatal("shared dispatcher missed the follow-up", r)
 	}
 	a.Key, a.Mode, a.To = "stop", "interrupt", "worker"
 	if _, err := c.invoke(context.Background(), "send", uuid(), a); !errors.Is(err, errAccess) {
@@ -195,7 +208,7 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 	restarted := &node{store: s}
 	r, err := restarted.hostControl(context.Background(), digest(l.Token), origin, a)
 	must(t, err)
-	if r.Status != "applied" || mutations.Load() != 2 {
+	if r.Status != "applied" || mutations.Load() != 3 {
 		t.Fatal("restart replayed interrupt")
 	}
 	d, _ := h.view()
@@ -214,7 +227,7 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 	if resumed.Event.Task != id || resumed.Event.To != "origin" || resumed.Event.Mode != "status_only" || resumed.Event.State != "running" || resumed.Event.Sequence != d.Tasks[id].Task.Sequence {
 		t.Fatal("the delegating chat did not receive a silent resume update")
 	}
-	_, err = h.send(d.Host.Dispatcher, args{Task: id, State: "done", Key: "verified", Text: "updated result", OriginRevision: 2})
+	_, err = h.send(d.Host.Dispatcher, args{Task: id, State: "done", Key: "verified", Text: "updated result", OriginRevision: 4})
 	must(t, err)
 }
 

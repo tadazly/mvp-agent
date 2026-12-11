@@ -3,12 +3,114 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestDefaultSendUsesLiveDeliveryForEveryHostedTarget(t *testing.T) {
+	for _, status := range []string{"active", "idle"} {
+		for _, direction := range []string{"origin-dispatcher", "origin-worker", "dispatcher-worker", "worker-dispatcher"} {
+			t.Run(direction+"/"+status, func(t *testing.T) {
+				host, origin, dispatcher, l := pairTest(t)
+				id, chat, worker, turn := uuid(), uuid(), uuid(), uuid()
+				source, target, sender := host, dispatcher, worker
+				_, targetRole, _ := strings.Cut(direction, "-")
+				a := args{Task: id, Key: "message", Text: "independent task update"}
+				switch direction {
+				case "origin-dispatcher":
+					source, sender = origin, chat
+				case "origin-worker":
+					source, sender, target, a.To = origin, chat, worker, "worker"
+				case "dispatcher-worker":
+					sender, target, a.To = dispatcher, worker, "worker"
+				}
+				must(t, host.update(func(d *db) error {
+					v := newTask(id, chat, "original task", "running")
+					v.Worker = worker
+					d.Tasks[id] = assignment{Task: v, Peer: digest(l.Token)}
+					// Earlier input is still running in the target chat.
+					d.Pending = []delivery{{Thread: target, Attempted: true, Admitted: true,
+						Event: envelope{ID: uuid(), Task: id, To: targetRole}}}
+					return nil
+				}))
+				must(t, origin.update(func(d *db) error {
+					d.Local[id] = newOriginTask(id, chat, l.Pin, "original task", "running")
+					return nil
+				}))
+				steers, queues := 0, 0
+				var delivered string
+				host.runtime.current = queueWire(t, func(method string, p fields) fields {
+					if p["threadId"] != target {
+						t.Error("wrong destination", p)
+					}
+					switch method {
+					case "thread/read":
+						return fields{"thread": fields{"id": target, "status": fields{"type": status}}}
+					case "thread/turns/list":
+						return fields{"data": []fields{{"id": turn, "status": "inProgress", "items": []fields{{"type": "userMessage", "clientId": uuid()}}}}}
+					case "turn/steer":
+						steers++
+						delivered = p["clientUserMessageId"].(string)
+						if p["expectedTurnId"] != turn {
+							t.Error("wrong pinned turn")
+						}
+						return fields{"turnId": turn}
+					case "thread/queue/add":
+						queues++
+						delivered = p["clientUserMessageId"].(string)
+						return fields{}
+					default:
+						t.Error(method)
+						return fields{}
+					}
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				send := func() {
+					t.Helper()
+					r, err := source.invoke(ctx, "send", sender, a)
+					must(t, err)
+					if r.(controlResult).Mode != "steer" {
+						t.Fatal("send lost its uniform default", r)
+					}
+					if source == origin {
+						d, _ := origin.view()
+						if len(d.Outbox) != 1 {
+							t.Fatal("duplicate outbox message")
+						}
+						must(t, d.Outbox[0].submit(ctx, l))
+					}
+				}
+				send()
+				send()
+				d, _ := host.view()
+				if len(d.Pending) != 2 {
+					t.Fatal("lost or duplicated input", d.Pending)
+				}
+				p := d.Pending[1]
+				if status == "active" {
+					if steers != 1 || queues != 0 || !p.Admitted || p.ObservedTurn != turn || delivered != p.Event.ID {
+						t.Fatal("default send waited for the previous input")
+					}
+				} else {
+					if steers != 0 || p.Steer != nil || p.Event.Mode != "queue" {
+						t.Fatal("idle target did not fall back")
+					}
+					_, err := host.deliver(ctx, p)
+					must(t, err)
+					if queues != 1 || delivered != p.Event.ID {
+						t.Fatal("fallback changed or duplicated input")
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestFirstSendSteersBusyDispatcherOrQueuesOnce(t *testing.T) {
 	for _, test := range []struct {
@@ -212,6 +314,118 @@ func TestFirstSteerStillReachesLegacyHost(t *testing.T) {
 	l := link{URL: srv.URL, Pin: digest(string(srv.Certificate().Raw)), Token: secret()}
 	m := submission{ID: uuid(), Task: uuid(), Origin: uuid(), Text: "new task", New: true, PreferSteer: true}
 	must(t, m.submit(context.Background(), l))
+}
+
+func TestConcurrentSteerAdmissionUsesOneNativeInput(t *testing.T) {
+	host, _, dispatcher, l := pairTest(t)
+	m := submission{ID: uuid(), Task: uuid(), Origin: uuid(), Text: "new task", New: true, PreferSteer: true}
+	must(t, host.accept(digest(l.Token), m))
+	d, _ := host.view()
+	p, turn := d.Pending[0], uuid()
+	var steers atomic.Int32
+	host.runtime.current = queueWire(t, func(method string, params fields) fields {
+		switch method {
+		case "thread/read":
+			return fields{"thread": fields{"id": dispatcher, "status": fields{"type": "active"}}}
+		case "thread/turns/list":
+			return fields{"data": []fields{{"id": turn, "status": "inProgress"}}}
+		case "turn/steer":
+			steers.Add(1)
+			return fields{"turnId": turn}
+		default:
+			t.Error("duplicate or unexpected native operation", method)
+			return fields{}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := host.deliver(ctx, p)
+			done <- err
+		}()
+	}
+	for range 2 {
+		must(t, <-done)
+	}
+	d, _ = host.view()
+	if steers.Load() != 1 || len(d.Pending) != 1 || !d.Pending[0].Admitted {
+		t.Fatal("concurrent tool and background delivery repeated the input")
+	}
+}
+
+func TestExistingSendFallsBackOnlyAfterDefiniteLegacyRejection(t *testing.T) {
+	for _, to := range []string{"dispatcher", "worker"} {
+		for _, attempted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/attempted=%v", to, attempted), func(t *testing.T) {
+				m := submission{ID: uuid(), Task: uuid(), Origin: uuid(), Text: "task update", To: to,
+					RequestID: "update", PreferSteer: true, ExpectedTurn: uuid()}
+				if to == "dispatcher" {
+					m.To = "" // The legacy submission defaults to the dispatcher.
+				}
+				queued := map[string]string{}
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/v1/send" {
+						var legacy struct {
+							ID     string `json:"messageId"`
+							Task   string `json:"taskId"`
+							Origin string `json:"originThreadId"`
+							Text   string `json:"text"`
+						}
+						if to != "dispatcher" || !incoming(w, r, &legacy) || legacy.ID != m.ID || legacy.Task != m.Task || legacy.Origin != m.Origin || legacy.Text != m.Text {
+							t.Error("legacy queue route changed")
+							return
+						}
+						queued[legacy.ID] = legacy.Text
+						response(w, fields{"accepted": true})
+						return
+					}
+					var request controlRequest
+					if r.URL.Path != "/v1/control" || !incoming(w, r, &request) {
+						t.Error("legacy control route changed")
+						return
+					}
+					a := request.Args
+					if request.Origin != m.Origin || a.Task != m.Task || a.To != to || a.Text != m.Text {
+						t.Error("changed task or target", request)
+					}
+					result := controlResult{Task: m.Task, Mode: a.Mode}
+					if a.Mode == "steer" {
+						if a.Key != m.RequestID || a.Turn != m.ExpectedTurn {
+							t.Error("changed original request identity")
+						}
+						result.Status = "unavailable"
+						if attempted {
+							result.Turn = m.ExpectedTurn
+						}
+					} else {
+						if to != "worker" || a.Mode != "queue" || a.Key == m.RequestID || a.Turn != "" {
+							t.Error("unsafe fallback", a)
+						}
+						queued[a.Key] = a.Text
+						result.Status = "queued"
+					}
+					response(w, result)
+				}))
+				defer srv.Close()
+				l := link{URL: srv.URL, Pin: digest(string(srv.Certificate().Raw)), Token: secret()}
+				for range 2 {
+					err := m.submit(context.Background(), l)
+					if (err != nil) != attempted {
+						t.Fatal("lost ambiguous request or rejected safe fallback", err)
+					}
+				}
+				want := 1
+				if attempted {
+					want = 0
+				}
+				if len(queued) != want {
+					t.Fatal("fallback lost or duplicated a message", queued)
+				}
+			})
+		}
+	}
 }
 
 func TestFirstSendRetryAfterUpgradeKeepsPreviouslyQueuedTask(t *testing.T) {

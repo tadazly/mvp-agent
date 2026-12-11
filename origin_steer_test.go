@@ -179,9 +179,9 @@ func TestOriginSteerReport(t *testing.T) {
 	}
 
 	bound.Store(uuid())
-	a.Key = "unrelated"
-	call(a, "queued")
-	call(a, "queued")
+	a.Key = "another-task"
+	call(a, "applied")
+	call(a, "applied")
 	a.AttachmentIDs = nil
 	bound.Store(taskID)
 	status.Store("idle")
@@ -207,7 +207,7 @@ func TestOriginSteerReport(t *testing.T) {
 	a.OriginRevision = 1
 	call(a, "pending")
 	d, _ = host.view()
-	if delivered.Load() != 1 || d.Tasks[taskID].Task.State != "done" {
+	if delivered.Load() != 2 || d.Tasks[taskID].Task.State != "done" {
 		t.Fatal("offline state or extra native steer")
 	}
 	for _, p := range d.Pending {
@@ -216,41 +216,12 @@ func TestOriginSteerReport(t *testing.T) {
 		}
 	}
 	d, _ = origin.view()
-	if len(d.Pending) != 5 || !d.Local[taskID].NotificationsPaused {
+	if len(d.Pending) != 4 || !d.Local[taskID].NotificationsPaused {
 		t.Fatal("fallbacks were lost or resumed a paused task", d.Pending)
 	}
 	first := d.Pending[0]
-	if first.Thread != chat || first.Event.Task != taskID || first.Event.Mode != "queue" || len(first.Event.Files) != 1 || first.Event.Files[0].ID != ref.ID || first.Event.Text != a.Text {
+	if first.Thread != chat || first.Event.Task != taskID || first.Event.Mode != "queue" || len(first.Event.Files) != 0 || first.Event.Text != a.Text {
 		t.Fatal("fallback changed the original report or attachment", first)
-	}
-}
-
-func TestOriginTurnRequiresTaskEvidence(t *testing.T) {
-	a, b, chat, other := uuid(), uuid(), uuid(), uuid()
-	n := testNode(t)
-	d := &n.data
-	d.Local[a] = newOriginTask(a, chat, "h", "A", "running")
-	d.Local[b] = newOriginTask(b, chat, "h", "B", "running")
-	d.Receipts[digest(chat+"\x00\x00start")] = receipt{Task: a}
-	check := func(want bool, items ...turnItem) {
-		t.Helper()
-		if n.ownsOriginTurn(chat, a, codexTurn{Items: items}) != want {
-			t.Fatalf("turn ownership wanted %v", want)
-		}
-	}
-	send := turnItem{Type: "mcpToolCall", Server: "mvp-agent", Tool: "send", Status: "completed", Arguments: json.RawMessage(`{"requestId":"start"}`)}
-	check(true, send)
-	status := turnItem{Type: "mcpToolCall", Server: "mvp-agent", Tool: "status", Status: "completed", Arguments: json.RawMessage(`{"taskId":"` + b + `"}`)}
-	check(false, status)
-	check(false, send, status)
-	status.Server = "another-plugin"
-	check(false, status)
-	event := uuid()
-	d.Pending = []delivery{{Thread: chat, Attempted: true, Event: envelope{ID: event, Task: a, To: "origin"}}}
-	check(true, turnItem{Type: "userMessage", ClientID: event})
-	check(false, turnItem{Type: "userMessage", Content: json.RawMessage(`[{"type":"text","text":"` + a + `"}]`)})
-	if n.ownsOriginTurn(other, a, codexTurn{Items: []turnItem{send}}) {
-		t.Fatal("other chat associated")
 	}
 }
 

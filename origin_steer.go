@@ -2,76 +2,15 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
-// Match the plugin's actual send/status calls, including a new send whose
-// task ID only exists in the local receipt. User-authored text is not proof.
-func (n *node) ownsOriginTurn(thread, id string, turn codexTurn) bool {
-	d, _ := n.view()
-	var bound string
-	for _, item := range turn.Items {
-		var candidate string
-		switch item.Type {
-		case "userMessage":
-			if event := item.eventID(); event != "" {
-				for _, p := range d.Pending {
-					if p.Attempted && p.Thread == thread && p.Event.To == "origin" && (p.Event.ID == event || p.Event.ID == item.ClientID) {
-						candidate = p.Event.Task
-						break
-					}
-				}
-			}
-		case "mcpToolCall":
-			if item.Server != "mvp-agent" || (item.Tool != "status" && item.Tool != "send") || item.Status != "completed" || (len(item.Error) > 0 && string(item.Error) != "null") {
-				continue
-			}
-			var a struct {
-				Task      string `json:"taskId"`
-				Key       string `json:"requestId"`
-				ReportRef string `json:"reportRef"`
-			}
-			if json.Unmarshal(item.Arguments, &a) != nil {
-				continue
-			}
-			candidate = a.Task
-			if strings.HasPrefix(candidate, "#") || item.Tool == "status" && a.ReportRef != "" {
-				ref := candidate
-				if a.ReportRef != "" {
-					ref = a.ReportRef
-				}
-				if e, err := n.readReport(thread, ref); err == nil {
-					candidate = e.Task
-				}
-			}
-			if candidate == "" && item.Tool == "send" && a.Key != "" {
-				candidate = d.Receipts[digest(thread+"\x00\x00"+a.Key)].Task
-			}
-		}
-		if candidate == "" || d.Local[candidate].Origin != thread {
-			continue
-		}
-		if bound != "" && bound != candidate {
-			return false
-		}
-		bound = candidate
-	}
-	return bound == id
-}
-
 func (n *node) deliveryTurn(ctx context.Context, p delivery, expected string) (*codexClient, string, error) {
 	lookup := func(client *codexClient) (string, error) {
-		if p.Event.NewTask && p.Event.To == "dispatcher" {
-			// The designated dispatcher accepts new tasks even while its
-			// current turn is working on a different task.
-			turn, err := client.activeTurn(ctx, p.Thread, expected)
-			return turn.ID, err
-		}
-		return n.taskTurn(ctx, client, p.Thread, p.Event.Task, expected, true)
+		turn, err := client.activeTurn(ctx, p.Thread, expected)
+		return turn.ID, err
 	}
 	turn, err := lookup(&n.runtime)
 	if err == nil {
@@ -96,45 +35,43 @@ type steerAttempt struct {
 	Reported bool   `json:",omitempty"`
 }
 
-func (n *node) steerOrigin(ctx context.Context, caller string, a args) (any, error) {
-	d, _ := n.view()
-	t, ok := d.Tasks[a.Task]
-	if !ok || !d.Host.Enabled || d.Host.Dispatcher != caller || !d.Peers[t.Peer] {
-		return nil, errAccess
-	}
-	if !validID(a.Task) || !validText(a.Text) || a.Key == "" || len(a.Key) > 160 || (a.Turn != "" && !validID(a.Turn)) || a.Resume {
-		return nil, errors.New("引导委托聊天需要有效的任务、正文、requestId 和回合")
-	}
-	key, fp := digest(caller+"\x00"+a.Task+"\x00"+a.Key), signature(a)
-	if old, exists := d.Receipts[key]; exists {
-		if old.Fingerprint != fp {
-			return nil, errRequest
-		}
+// All ordinary sends persist their payload before attempting native delivery.
+// The same receipt survives fallback, retries and an offline origin.
+func (n *node) sendMessage(ctx context.Context, caller string, a args) (any, error) {
+	key := digest(caller + "\x00" + a.Task + "\x00" + a.Key)
+	var value any
+	var err error
+	if len(a.Files)+len(a.AttachmentIDs) > 0 {
+		value, err = n.sendAttachments(ctx, caller, a)
 	} else {
-		var err error
-		if len(a.Files)+len(a.AttachmentIDs) > 0 {
-			_, err = n.sendAttachments(ctx, caller, a)
-		} else {
-			_, err = n.send(caller, a)
-		}
-		if err != nil {
-			return nil, err
+		value, err = n.send(caller, a)
+	}
+	if err != nil {
+		return nil, err
+	}
+	result := value.(controlResult)
+	if result.Mode != "steer" || result.Status != "pending" {
+		return result, nil
+	}
+	d, _ := n.view()
+	for _, p := range d.deliveryHeads() {
+		if p.ReturnKey == key && p.Thread != "" && p.Steer != nil && !p.Steer.Sent {
+			// Background delivery can race this call. The durable Sent flag
+			// allows only one of them to issue the native steer.
+			if _, err := n.deliver(ctx, p); err != nil {
+				return result, nil // The saved event remains eligible for retry.
+			}
+			break
 		}
 	}
-	// A caller can leave while the receiver is offline or downloading a file.
-	// Polling the same requestId reads the original receipt.
 	wait, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	for {
 		d, changed := n.view()
-		s, ok := d.Controls[key]
-		if !ok || s.Fingerprint != fp {
-			return nil, errRequest
-		}
-		r := controlResult{Task: a.Task, Mode: "steer", Status: s.Status, Turn: s.Turn, Detail: s.Detail, AttachmentIDs: d.Receipts[key].Files,
-			Notification: "回报已按任务保存。委托端自动处理引导或排队，可用相同 requestId 查询投递结果。"}
+		s := d.Controls[key]
+		result.Status, result.Turn, result.Detail = s.Status, s.Turn, s.Detail
 		if s.Status != "pending" || wait.Err() != nil {
-			return r, nil
+			return result, nil
 		}
 		select {
 		case <-wait.Done():
@@ -144,19 +81,35 @@ func (n *node) steerOrigin(ctx context.Context, caller string, a args) (any, err
 }
 
 func (d *db) steerTarget(p delivery) (task, bool) {
-	if p.Event.To == "dispatcher" {
-		job, ok := d.Tasks[p.Event.Task]
-		return job.Task, ok && p.Event.NewTask && d.Host.Enabled && d.Host.Dispatcher == p.Thread
+	if p.Event.To == "origin" {
+		t, ok := d.Local[p.Event.Task]
+		return t, ok && t.Origin == p.Thread
 	}
-	t, ok := d.Local[p.Event.Task]
-	return t, ok && t.Origin == p.Thread
+	job, ok := d.Tasks[p.Event.Task]
+	target := d.Host.Dispatcher
+	if p.Event.To == "worker" {
+		target = job.Task.Worker
+	}
+	return job.Task, ok && d.Host.Enabled && target == p.Thread
 }
 
 func (n *node) deliverSteer(ctx context.Context, p delivery) (bool, error) {
-	if p.Steer.Sent {
-		return n.reconcileSteer(ctx, p)
-	}
+	// A tool call and the delivery loop can discover the same pending input.
+	// Serialize admission with interruption and re-read after taking the lock.
+	n.controlMu.Lock()
+	defer n.controlMu.Unlock()
 	d, _ := n.view()
+	i := d.pendingIndex(p.Event.ID, "")
+	if i < 0 || d.Pending[i].Thread != p.Thread || d.Pending[i].Steer == nil {
+		return false, nil
+	}
+	if d.Pending[i].Steer.Sent {
+		if !p.Steer.Sent {
+			return false, nil // Only the delivery loop reconciles sent attempts.
+		}
+		return n.reconcileSteer(ctx, d.Pending[i])
+	}
+	p = d.Pending[i]
 	t, ok := d.steerTarget(p)
 	if !ok {
 		return false, nil
@@ -179,7 +132,7 @@ func (n *node) deliverSteer(ctx context.Context, p delivery) (bool, error) {
 	ready := t.filesReady(p.Event.Files)
 	if ready {
 		p.Event.Files = n.localFileRefs(t.ID, p.Event.Files)
-		if p.Event.NewTask && len(t.OriginUpdates) > 0 {
+		if p.Event.To == "dispatcher" && len(t.OriginUpdates) > 0 {
 			p.Event.LatestOriginUpdate = &t.OriginUpdates[len(t.OriginUpdates)-1]
 		}
 		if err := n.prepareReport(p.Thread, &p.Event); err != nil {
@@ -273,15 +226,26 @@ func (n *node) finishSteer(p delivery, status, detail string) (bool, error) {
 				d.OriginAcks = map[string]originAck{}
 			}
 			d.OriginAcks[key] = ack
+		} else {
+			if v.ReturnKey != "" {
+				rec := d.Controls[v.ReturnKey]
+				rec.Status, rec.Turn, rec.Detail = status, v.Steer.Turn, detail
+				d.Controls[v.ReturnKey] = rec
+			}
+			if v.OriginRevision > 0 {
+				job := d.Tasks[v.Event.Task]
+				job.Task.OriginUpdates[v.OriginRevision-1].DeliveryStatus = status
+				d.Tasks[v.Event.Task] = job
+			}
 		}
 		switch status {
 		case "queued":
 			v.Event.Mode, v.Event.ExpectedTurn, v.Steer = "queue", "", nil
-			if v.Event.NewTask {
+			if v.Event.To == "dispatcher" {
 				v.Thread = d.Host.Dispatcher
 			}
 		case "applied":
-			if v.Event.NewTask {
+			if v.Event.To != "origin" {
 				// Preserve ordering of later updates for the same task.
 				v.Attempted, v.Admitted, v.ObservedTurn, v.Steer = true, true, v.Steer.Turn, nil
 			} else {

@@ -38,6 +38,36 @@ func snapshotWorkspace(t *testing.T) string {
 	return root
 }
 
+func TestRemoteControlKeepsAttachmentSharingBoundary(t *testing.T) {
+	host, _, _, l := pairTest(t)
+	id, origin := uuid(), uuid()
+	ref := fileRef{ID: uuid(), Name: "local-note.txt", Size: 1, SHA256: digest("x")}
+	must(t, host.update(func(d *db) error {
+		job := newTask(id, origin, "review files", "running")
+		job.Worker = uuid()
+		if err := job.registerFiles([]fileRef{ref}, false, true, false); err != nil {
+			return err
+		}
+		d.Tasks[id] = assignment{Task: job, Peer: digest(l.Token)}
+		return nil
+	}))
+	a := args{Task: id, Key: "reuse-file", Text: "review this file", To: "worker", Mode: "queue", AttachmentIDs: []string{ref.ID}}
+	if _, err := host.hostControl(context.Background(), digest(l.Token), origin, a); !errors.Is(err, errAccess) {
+		t.Fatal("remote caller reused an unshared host attachment", err)
+	}
+	must(t, host.update(func(d *db) error {
+		job := d.Tasks[id]
+		job.Task.Attachments[0].Shared = true
+		d.Tasks[id] = job
+		return nil
+	}))
+	result, err := host.hostControl(context.Background(), digest(l.Token), origin, a)
+	must(t, err)
+	if result.Status != "queued" {
+		t.Fatal("shared attachment was not admitted", result)
+	}
+}
+
 func TestFileResumeRoutesAndReceipts(t *testing.T) {
 	ctx := context.Background()
 	h, c, hub, l := pairTest(t)
@@ -211,7 +241,7 @@ func TestRecoverOnlyUncommittedSnapshots(t *testing.T) {
 	}
 }
 
-func TestSteerWithNewFilePinsTurnAndSilentUpload(t *testing.T) {
+func TestSteerWithNewFileUsesVerifiedSnapshotAndPinnedTurn(t *testing.T) {
 	h, c, _, link := pairTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -280,20 +310,36 @@ func TestSteerWithNewFilePinsTurnAndSilentUpload(t *testing.T) {
 		go func() { defer wg.Done(); loop(g) }()
 	}
 	defer func() { stop(); wg.Wait() }()
-	a := args{Task: id, Text: "use the updated file", Key: "update", To: "worker", Mode: "steer", Files: []string{"change.txt"}}
+	a := args{Task: id, Text: "use the updated file", Key: "update", To: "worker", Mode: "steer", Turn: turn, Files: []string{"change.txt"}}
 	out, err := c.invoke(ctx, "send", origin, a)
 	must(t, err)
-	if out.(controlResult).Status != "applied" {
+	if out.(controlResult).Status != "submitted" {
 		t.Fatal(out)
+	}
+	for steers.Load() == 0 {
+		d, changed := h.view()
+		for _, p := range d.deliveryHeads() {
+			if p.Steer != nil && d.Tasks[id].Task.filesReady(p.Event.Files) {
+				_, err := h.deliver(ctx, p)
+				must(t, err)
+			}
+		}
+		if steers.Load() == 0 {
+			select {
+			case <-changed:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
 	}
 	must(t, os.Remove(filepath.Join(project, "change.txt")))
 	out, err = c.invoke(ctx, "send", origin, a)
 	must(t, err)
-	if out.(controlResult).Status != "applied" || steers.Load() != 1 {
+	if out.(controlResult).Status != "submitted" || steers.Load() != 1 {
 		t.Fatal("replayed live control", out)
 	}
 	d, _ := h.view()
-	if len(d.Pending) != 1 || len(d.Tasks[id].Task.OriginUpdates) != 1 {
-		t.Fatal("silent staging woke chat or duplicated revision")
+	if len(d.Pending) != 2 || len(d.Tasks[id].Task.OriginUpdates) != 1 {
+		t.Fatal("file delivery duplicated its input or task revision")
 	}
 }
