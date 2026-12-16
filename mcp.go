@@ -31,10 +31,10 @@ func tool(name, desc string, props map[string]string, required ...string) toolDe
 			continue
 		}
 		typ := "string"
-		if k == "stop" || k == "resume" || k == "listPeers" || k == "inspectQueue" {
+		if k == "stop" || k == "resume" || k == "listPeers" || k == "inspectQueue" || k == "coordinationOnly" {
 			typ = "boolean"
 		}
-		if k == "originRevision" || k == "waitSeconds" || k == "afterSequence" || k == "attachmentOffset" {
+		if k == "originRevision" || k == "waitSeconds" || k == "afterSequence" || k == "attachmentOffset" || k == "reviewedRevision" {
 			typ = "integer"
 		}
 		p[k] = fields{"type": typ, "description": v}
@@ -48,17 +48,19 @@ func tool(name, desc string, props map[string]string, required ...string) toolDe
 
 var operations = []toolDef{
 	tool("host", "绑定主调度、签发十分钟有效的配对码，或由绑定的调度管理入站访问。", map[string]string{
-		"listen": "本机局域网 IP:端口，0 自动选端口。", "workspace": "授权的本机项目目录，默认当前聊天的项目。", "stop": "停止共享。",
+		"dispatchMode": "用户要求一单一个独立执行会话时选 worker_required。manual 允许手动决定。共享中单独设置会持久保存，不另发配对码。",
+		"listen":       "本机局域网 IP:端口，0 自动选端口。", "workspace": "授权的本机项目目录，默认当前聊天的项目。", "stop": "停止共享。",
 		"allowFrom": "允许连接的来源 IP 或私网 CIDR。单独传此项只更新已有主调度的规则，空数组恢复私网来源。首次共享时同时传 workspace 或 listen。",
 		"listPeers": "单独使用，查看设备 ID、配对来源、访问规则和连接拒绝计数。", "revokePeerId": "单独使用，从此主机永久撤销指定设备凭据。",
 	}),
 	tool("hosts", "列出本设备已配对的主机及当前聊天的默认主机。", nil),
 	tool("pair", "用配对码添加主机，或选用已配对主机作为当前聊天的默认目标。", map[string]string{"code": "新配对时传完整配对码。", "hostId": "选择已有主机时传 hosts 中的 ID，与 code 二选一。", "name": "可选，用用户提供的名称给这台主机添加本地备注。"}),
-	tool("send", "发送任务、补充要求或回报。省略 mode 时统一优先 steer 目标聊天的当前回合，无法引导时自动排队。普通进度用 status_only，需要另开一轮时用 queue。", map[string]string{
-		"taskId": "新任务省略。已有任务用 taskId，也可直接用本聊天回报中的 #编号。", "text": "任务或回报正文。简短结果直接写在这里；有详细记录时配合 summary。interrupt 时可省略。", "requestId": "本次操作的稳定标识，重试原样复用。",
+	tool("send", "发单、补充、加急、返工和交付均省略 mode，默认优先 steer，无法引导时自动排队。只有用户明确要求排队或另开一轮才传 queue。普通进度用 status_only。", map[string]string{
+		"coordinationOnly": "仅纯问候、查询等无需执行的事项直接答复 done 时为 true。开发、操作和验证必须先派工。",
+		"taskId":           "新任务省略。已有任务用 taskId，也可直接用本聊天回报中的 #编号。", "text": "任务或回报正文。简短结果直接写在这里；有详细记录时配合 summary。interrupt 时可省略。", "requestId": "本次操作的稳定标识，重试原样复用。",
 		"summary":        "可选。回报正文较长时，写一句可独立处理的结论，保留待办或阻塞（单行、最多 280 个字符）。接收 Agent 直接读这句，全文按需查看。",
 		"hostId":         "可选，仅新任务可指定目标，取 hosts 中的 ID。省略时用当前聊天的默认主机。",
-		"mode":           "默认 steer，回执不明时核对原消息，确认无法引导后自动 queue。显式 queue 让消息另开一轮，status_only 只更新状态，interrupt 停止指定回合。",
+		"mode":           "通常省略，默认 steer。仅用户明确要求排队或另开一轮才传 queue。status_only 只更新状态，interrupt 停止指定回合。",
 		"to":             "origin、dispatcher 或 worker。普通消息中主调度默认回报 origin，委托方和工作方默认发往 dispatcher。给已有工作会话发指示时指定 worker。",
 		"expectedTurnId": "可选，将 steer 或 interrupt 限定到指定回合。省略时由接收端锁定目标聊天的当前回合。",
 		"state":          "调度回报给 origin 时可设 accepted、running、needs_input、paused、done、failed。",
@@ -69,13 +71,14 @@ var operations = []toolDef{
 	tool("status", "按 reportRef 读取某条回报的原文和附件，或按 taskId 查询最新进展。委托方明确要在本轮等回报时可限时等待。", map[string]string{
 		"reportRef":        "仅在需要原文、附件路径或独立核验时，单独传聊天消息里的 #编号读取该条回报。摘要足够时直接处理。",
 		"attachmentOffset": "与 taskId 单独使用，从 0 起按登记顺序每页最多 16 个。大任务默认展示最近附件和当前回报的引用。完整列表按 nextAttachmentOffset 继续读取。",
-		"inspectQueue":     "任务疑似停滞时传 true 和 taskId，只读查看本机及原主机的队列积压和最近恢复记录。state 是任务的上次状态，不能证明当前有回合在运行。",
+		"inspectQueue":     "与 taskId 单独使用，查本机与主机队列、最近投递阶段与原因、workerBound 和拒收记录。state 是上次报告，不能证明有回合在运行。",
+		"reviewedRevision": "仅主调度确认已处理到的补充版本。与 taskId 单独使用，跳过该版本及以前未投递的自动排队文字补充。结单自动确认。",
 		"taskId":           "可选，指定一个任务。", "resume": "用户希望恢复本聊天此任务的推送时传 true，并指定 taskId。缺省只读。",
 		"waitSeconds":   "委托方等待指定任务的新回报，1 到 30 秒。到期返回当前状态和 waitStatus=timeout。",
 		"afterSequence": "与 waitSeconds 同用，传已读的 reportSequence，缺省从 0 开始。",
 	}),
 	tool("history", "在主调度已授权的项目中按名称查询历史会话。", map[string]string{"workspace": "可选，所查子项目的绝对路径。", "query": "可选，聊天标题中的文字。", "cursor": "下一页游标。"}),
-	tool("work", "为任务创建独立 Codex 工作会话，或从选定的项目历史 fork，重复调用复用已绑定的工作会话。", map[string]string{"taskId": "已收到的任务 ID。", "text": "交给工作会话的任务说明，缺省使用原始委托。", "sourceThreadId": "可选，history 查到的本机项目历史。", "workspace": "可选，授权范围内的项目目录。"}, "taskId"),
+	tool("work", "独立派工模式下每笔执行类任务必须先用 work 绑定工作会话。重复调用只返回原绑定，续派用 send(to=worker)。", map[string]string{"taskId": "已收到的任务 ID。", "originRevision": "有补充时先核对 status.originUpdates，传入最新 revision。", "text": "包含最新要求、共享资源和交接范围的工作说明。缺省使用原始委托。", "sourceThreadId": "可选，history 查到的本机项目历史。", "workspace": "可选，授权范围内的项目目录。"}, "taskId"),
 	tool("watch", "主调度可选登记本回合启动或续派的直属 subagent 的单轮完成事件。仅记录事实，不判定结果或执行任务。status(taskId) 可查 subagentWatches。", map[string]string{
 		"taskId": "所属委托。", "requestId": "本任务内本轮登记的唯一标识。重试、标记已处理或取消时沿用。",
 		"agentPath": "登记时必填，使用 Codex 返回的完整路径，如 /root/review。", "expectedTurnId": "可选，限定子回合 ID。",

@@ -38,7 +38,31 @@ codex plugin add mvp-agent@s-plugins
 
 跨电脑的指示先持久保存到发件队列，返回 `deliveryStatus=submitted`。接收端保存后尝试实时投递，离线期间的消息会在重连后继续处理。附件在目标电脑完成校验后才交给聊天。旧主机沿用其已有投递能力，升级前已接收请求的重试会复用原回执。
 
-发送回执的 `deliveryStatus` 区分了当前回合已接受（`applied`）、目标聊天已排队（`queued`）和接收端等待投递（`pending`）。原生调用发出后如果回执不确定（`unconfirmed`），插件会核对原回合的消息记录，确认该回合已结束且未收到这条引导后再排队。重复查询沿用原来的 `requestId` 和参数。
+发单、追加、加急或返工通常省略 mode。只有用户明确要求排队或另开一轮才用 queue。`applied` 表示当前回合已接收，`pending` 表示等待投递，旧回执 `queued` 仅说明选择了排队路径。原生回执不明确时（`unconfirmed`）插件核对原回合，重试沿用同一 `requestId` 和参数。
+
+### 专职调度
+
+在已共享的主会话调用 `host(dispatchMode="worker_required")`，单独切换不会签发配对码。该模式保存在主机，使用 `manual` 可恢复手动决定。每个执行类任务先查 `status(taskId)`，核对来源、已有执行者、最新补充和文件冲突，再调用 `work(taskId, text, originRevision)`。主调度完成分派即可结束本轮，等待工作会话回报。已有绑定用 `send(to="worker")` 续派。未绑定时插件拒绝回报 running 和执行结果 done。纯问候、查询等无需执行的答复用 `coordinationOnly=true` 回报 done。这个策略约束派工和回报，不会禁用聊天中的其他工具。
+
+结单时按最新 originRevision 核对委托要求。也可单独用 `status(taskId, reviewedRevision)` 确认已处理到的版本。已确认的自动排队文字补充仅在尚未尝试投递时跳过，保留原始历史、附件、显式 queue、已进 Codex 及回执待核实的消息。
+
+CLI 调度端可先运行 `codex app-server daemon start`，再用 `codex resume --remote unix:// <会话ID>` 连接同一个本机运行时。避免同时打开同一会话。`mvp-agent service status` 的 dispatcherRuntime 显示控制连接上的会话状态。owner_unreachable 表示控制连接不可用，notLoaded 表示该服务未加载此会话，idle 表示当前空闲。recentErrors 仅列最近一小时内的错误。
+
+使用独立的本机 App Server 时，先把 `MVP_AGENT_CODEX_SOCKET` 设为当前用户私有目录中的专用套接字绝对路径。在两个终端分别使用 `codex app-server --listen unix://<绝对路径>` 和 `codex resume --remote unix://<同一绝对路径> <会话ID>`，并确保插件后台启动时继承该变量。切换前先完成工作交接并停止旧后台。
+
+### 让独立工作会话沿用主调度权限
+
+默认沿用 Codex 的工作会话设置。主机用户明确授权后，在启动插件后台的环境中设置 `MVP_AGENT_INHERIT_PERMISSIONS_FROM=<已绑定的主调度会话ID>`。该主会话需要通过上面的共享 App Server 运行。先交接在途工作，再重启后台。用 `mvp-agent service status` 检查 `workerPermissions`，开启后显示 `inherit`，未开启显示 `default`，主调度不匹配显示 `mismatch`。移除变量并重启后台即可停止继承。配对端不能在任务参数中设置权限。
+
+启用后，创建、从历史分支创建、冷恢复和向空闲工作会话续派前，插件读取主调度的当前权限配置、审批策略和审批方式，并核对 Codex 返回的有效沙箱。读取失败、会话不匹配或权限不一致时停止本次派工或保留待投递消息。运行中的引导不会修改当前回合权限。需要立即切换时，先安全中断对应工作回合，再给原工作会话发送接续指令。
+
+**主调度为 Full Access 时，所有独立工作会话都能以该系统用户的权限访问本机文件和网络。** 只对可信的配对设备启用。授权工作目录用于选择项目，无法限制 Full Access 下的文件访问。插件不会代替用户批准交互请求。
+
+### 核对实际送达
+
+`status(taskId, inspectQueue=true)` 的 hostQueue 在新版主机上包含 workerBound 和最近 16 条委托指示 recentDeliveries。按 originRevision 核对 requestedMode、stage 和 reason。pending 仍在主机等待，admitted 已进入 Codex 队列，applied 已引导，reviewed 表示已确认处理并跳过通知。旧主机没有这些字段时保持未知。
+
+发件端遇到 HTTP 400 或明确的工作会话未绑定拒绝时，会隔离该消息并放行后续消息。查看 `status(taskId).rejectedMessages` 核对 requestId，原样重试返回 rejected。若原因是 worker_unbound，先核对最新进展，需要再次发给调度时使用新的 requestId。断网、限流和服务故障继续重试。旧版配对无需重建，发件队列修复在发件电脑升级后生效。
 
 工作方和主调度可以在 `send` 中附上单行 `summary`，把结论和待办直接交给接收 Agent，完整记录放在 `text`。简短回报只填 `text` 即可。聊天中显示来源、任务前缀、回报编号和摘要。接收 Agent 可直接答复，只有需要原文或附件时才用 `status(reportRef="#编号")` 读取对应消息。在原聊天里也可以把这个编号作为 `taskId` 继续操作。每条已投递回报的详情按接收聊天保存在本机插件数据目录的 `reports/` 下。
 
@@ -87,6 +111,8 @@ Codex 桌面端和插件后台运行时，排队回报可在原聊天未选中�
 开启共享会在选定的私网或回环地址监听一个 TCP 端口。同网段的设备可能发现它。已知委托电脑的地址时，可以在主调度聊天说「只允许这两台电脑连接」，并给出 IP。主调度可用 `host(allowFrom=[...])` 指定 IP 或私网 CIDR，立即断开范围外的连接。空数组恢复默认的私网及回环来源。使用隧道时填写主机实际看到的来源地址。插件在 TLS 握手前限制并发连接和未经认证的新连接，已认证的附件流按原分段大小传输。
 
 在主调度聊天说「列出已配对设备」可查看设备 ID、配对时观察到的来源和本次监听期间的拒绝计数。委托方可在 `hosts` 中核对自己对应的 `peerId`，旧记录可能没有来源地址。主调度可用 `host(revokePeerId=...)` 永久撤销这个设备对本主机的凭据，立即断开其连接。其他设备继续工作。已派出的本地工作需要停止时，可在主机上另行中断。应只向可信设备分享配对码，并为执行工作的系统账户配置所需的最小权限。
+
+重新授权已撤销设备时，双方先升级到支持撤销后换发凭据的版本。主机撤销后再签发新码，委托端正常调用 `pair(code)`。客户端在主机确认旧凭据已撤销后，为这台主机生成新凭据和 peerId。旧凭据保持失效，旧任务不自动继承。无需重置设备密钥或其他主机的配对。
 
 ## 运行环境
 

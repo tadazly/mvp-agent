@@ -130,7 +130,9 @@ func (n *node) sendOutbox(ctx context.Context, l link) {
 			c, cancel := context.WithTimeout(ctx, 12*time.Second)
 			err := m.submit(c, l)
 			cancel()
-			if err == nil {
+			if reason := rejectionReason(m, err); reason != "" {
+				err = n.rejectSubmission(l, m, reason)
+			} else if err == nil {
 				err = n.update(func(db *db) error {
 					for i, x := range db.Outbox {
 						if x.ID == m.ID {
@@ -201,6 +203,9 @@ func (n *node) markEvent(id string, admitted bool) error {
 			if p.Event.ID == id {
 				d.Pending[i].Attempted = true
 				d.Pending[i].Admitted = admitted
+				if admitted {
+					d.finishDelivery(p, "admitted", "")
+				}
 				break
 			}
 		}
@@ -237,7 +242,7 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 		d, _ := n.view()
 		if p.Event.To == "worker" && !d.Tasks[p.Event.Task].WorkerPaused {
 			var err error
-			if resumed, err = n.runtime.wakeWorker(ctx, p.Thread); err != nil {
+			if resumed, err = n.runtime.prepareWorker(ctx, p.Thread, d.Host.Dispatcher, false); err != nil {
 				return false, err
 			}
 		}
@@ -285,8 +290,22 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 			return false, nil
 		}
 	}
+	if p.Event.To == "worker" {
+		d, _ := n.view()
+		if workerPermissionMode(d.Host.Dispatcher) != "default" {
+			if !d.Host.Enabled || d.Tasks[p.Event.Task].Task.Worker != p.Thread || d.paused(p) {
+				return false, nil
+			}
+			if _, err := n.runtime.prepareWorker(ctx, p.Thread, d.Host.Dispatcher, true); err != nil {
+				return false, err
+			}
+		}
+	}
 	var send bool
 	if err := n.update(func(d *db) error {
+		if p.Event.To == "worker" && (!d.Host.Enabled || d.Tasks[p.Event.Task].Task.Worker != p.Thread || workerPermissionMode(d.Host.Dispatcher) == "mismatch") {
+			return errAccess
+		}
 		for i, current := range d.Pending {
 			if current.Event.ID == p.Event.ID && !d.paused(current) && !current.Admitted {
 				d.Pending[i].Attempted = true
@@ -306,6 +325,8 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 		}
 	}
 	p.Event.Files = n.localFileRefs(p.Event.Task, p.Event.Files)
+	current, _ := n.view()
+	p.Event.requireWorker = current.Host.DispatchMode == workerRequired
 	if err := n.prepareReport(p.Thread, &p.Event); err != nil {
 		return false, err
 	}
@@ -534,7 +555,14 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			n.hostMu.Lock()
 			listening := n.lan != nil
 			n.hostMu.Unlock()
-			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true, "subagentWatch": true, "reportSummaries": true})
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true, "subagentWatch": true, "reportSummaries": true, "dispatchPolicy": true})
+		case r.Method == "POST" && r.URL.Path == "/dispatcher-runtime":
+			d, _ := n.view()
+			status := "disabled"
+			if d.Host.Enabled {
+				status = dispatcherRuntime(r.Context(), &n.ownerRuntime, d.Host.Dispatcher)
+			}
+			response(w, fields{"status": status, "workerPermissions": workerPermissionMode(d.Host.Dispatcher)})
 		case r.Method == "POST" && r.URL.Path == "/quit":
 			response(w, fields{"stopping": true})
 			stop()
@@ -732,12 +760,16 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 		QueueInspection bool
 		SubagentWatch   bool
 		ReportSummaries bool
+		DispatchPolicy  bool
 	}
 	if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
 		return nil, err
 	}
 	if !health.MultiHost || (op == "host" && !a.Stop && health.LANProtection < 1) {
 		return nil, fmt.Errorf("本机仍在运行旧版后台 %s。现有任务结束后运行 mvp-agent service stop，再重试即可加载已安装的新版", health.Version)
+	}
+	if !health.DispatchPolicy && (a.DispatchMode != "" || a.CoordinationOnly || a.ReviewedRevision != 0) {
+		return nil, fmt.Errorf("当前后台 %s 不支持独立派工策略，请重启新版后台", health.Version)
 	}
 	if op == "send" && a.Mode == "steer" && a.To == "origin" && !health.OriginSteer {
 		return nil, fmt.Errorf("当前后台 %s 不支持引导委托聊天，请重新加载新版后台", health.Version)
@@ -785,8 +817,13 @@ func serviceInfo(dir string) (any, error) {
 		if len(lines) > 4 {
 			lines = lines[len(lines)-4:]
 		}
+		now := time.Now()
 		for _, l := range lines {
-			if l != "" {
+			if len(l) < 19 {
+				continue
+			}
+			when, parseErr := time.ParseInLocation("2006/01/02 15:04:05", l[:19], time.Local)
+			if parseErr == nil && !when.After(now) && now.Sub(when) <= time.Hour {
 				issues = append(issues, l)
 			}
 		}
@@ -798,5 +835,22 @@ func serviceInfo(dir string) (any, error) {
 		}
 	}
 	sort.Strings(threads)
-	return fields{"running": probeErr == nil, "version": health.Version, "listening": health.Listening, "sharing": s.Host.Enabled, "dispatcherThreadId": s.Host.Dispatcher, "listen": s.Host.Listen, "paired": len(s.Hosts) > 0, "pairedHostCount": len(s.Hosts), "outgoing": len(s.Outbox), "pending": len(s.Pending), "pendingThreads": threads, "recentErrors": issues}, nil
+	result := fields{"running": probeErr == nil, "version": health.Version, "listening": health.Listening, "sharing": s.Host.Enabled, "dispatcherThreadId": s.Host.Dispatcher, "listen": s.Host.Listen, "paired": len(s.Hosts) > 0, "pairedHostCount": len(s.Hosts), "outgoing": len(s.Outbox), "pending": len(s.Pending), "pendingThreads": threads, "recentErrors": issues}
+	if s.Host.Enabled {
+		result["dispatchMode"] = s.Host.DispatchMode
+		// Inspect the service's socket, even when the shell running status
+		// has a different environment from the one that launched the service.
+		var runtime struct{ Status, WorkerPermissions string }
+		if probeErr == nil && post(ctx, localHTTP, e.URL, "/dispatcher-runtime", e.Token, fields{}, &runtime) == nil && runtime.Status != "" {
+			result["dispatcherRuntime"] = runtime.Status
+			result["workerPermissions"] = runtime.WorkerPermissions
+		} else {
+			client := &codexClient{proxy: true}
+			defer client.close()
+			result["dispatcherRuntime"] = dispatcherRuntime(ctx, client, s.Host.Dispatcher)
+		}
+	}
+	result["rejectedCount"] = len(s.Rejected)
+	result["errorWindowMinutes"] = 60
+	return result, nil
 }

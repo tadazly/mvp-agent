@@ -14,37 +14,40 @@ import (
 )
 
 type args struct {
-	Listen         string    `json:"listen,omitempty"`
-	Workspace      string    `json:"workspace,omitempty"`
-	Stop           bool      `json:"stop,omitempty"`
-	AllowFrom      *[]string `json:"allowFrom,omitempty"`
-	ListPeers      bool      `json:"listPeers,omitempty"`
-	RevokePeerID   string    `json:"revokePeerId,omitempty"`
-	Code           string    `json:"code,omitempty"`
-	HostID         string    `json:"hostId,omitempty"`
-	Name           string    `json:"name,omitempty"`
-	Task           string    `json:"taskId,omitempty"`
-	Text           string    `json:"text,omitempty"`
-	Summary        string    `json:"summary,omitempty"`
-	ReportRef      string    `json:"reportRef,omitempty"`
-	Key            string    `json:"requestId,omitempty"`
-	To             string    `json:"to,omitempty"`
-	State          string    `json:"state,omitempty"`
-	Source         string    `json:"sourceThreadId,omitempty"`
-	Query          string    `json:"query,omitempty"`
-	Cursor         string    `json:"cursor,omitempty"`
-	Mode           string    `json:"mode,omitempty"`
-	AgentPath      string    `json:"agentPath,omitempty"`
-	Action         string    `json:"action,omitempty"`
-	ParentTurn     string    `json:"parentTurnId,omitempty"`
-	Turn           string    `json:"expectedTurnId,omitempty"`
-	Resume         bool      `json:"resume,omitempty"`
-	InspectQueue   bool      `json:"inspectQueue,omitempty"`
-	WaitSeconds    int       `json:"waitSeconds,omitempty"`
-	AfterSequence  *uint64   `json:"afterSequence,omitempty"`
-	OriginRevision int       `json:"originRevision,omitempty"`
-	Files          []string  `json:"files,omitempty"`
-	AttachmentIDs  []string  `json:"attachmentIds,omitempty"`
+	DispatchMode     string    `json:"dispatchMode,omitempty"`
+	CoordinationOnly bool      `json:"coordinationOnly,omitempty"`
+	ReviewedRevision int       `json:"reviewedRevision,omitempty"`
+	Listen           string    `json:"listen,omitempty"`
+	Workspace        string    `json:"workspace,omitempty"`
+	Stop             bool      `json:"stop,omitempty"`
+	AllowFrom        *[]string `json:"allowFrom,omitempty"`
+	ListPeers        bool      `json:"listPeers,omitempty"`
+	RevokePeerID     string    `json:"revokePeerId,omitempty"`
+	Code             string    `json:"code,omitempty"`
+	HostID           string    `json:"hostId,omitempty"`
+	Name             string    `json:"name,omitempty"`
+	Task             string    `json:"taskId,omitempty"`
+	Text             string    `json:"text,omitempty"`
+	Summary          string    `json:"summary,omitempty"`
+	ReportRef        string    `json:"reportRef,omitempty"`
+	Key              string    `json:"requestId,omitempty"`
+	To               string    `json:"to,omitempty"`
+	State            string    `json:"state,omitempty"`
+	Source           string    `json:"sourceThreadId,omitempty"`
+	Query            string    `json:"query,omitempty"`
+	Cursor           string    `json:"cursor,omitempty"`
+	Mode             string    `json:"mode,omitempty"`
+	AgentPath        string    `json:"agentPath,omitempty"`
+	Action           string    `json:"action,omitempty"`
+	ParentTurn       string    `json:"parentTurnId,omitempty"`
+	Turn             string    `json:"expectedTurnId,omitempty"`
+	Resume           bool      `json:"resume,omitempty"`
+	InspectQueue     bool      `json:"inspectQueue,omitempty"`
+	WaitSeconds      int       `json:"waitSeconds,omitempty"`
+	AfterSequence    *uint64   `json:"afterSequence,omitempty"`
+	OriginRevision   int       `json:"originRevision,omitempty"`
+	Files            []string  `json:"files,omitempty"`
+	AttachmentIDs    []string  `json:"attachmentIds,omitempty"`
 
 	AttachmentOffset *int `json:"attachmentOffset,omitempty"`
 
@@ -136,6 +139,10 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 	if !validID(thread) {
 		return nil, errors.New("需要调用方的真实 Codex threadId")
 	}
+	if a.DispatchMode != "" && op != "host" || a.CoordinationOnly && (op != "send" || a.State != "done") ||
+		a.ReviewedRevision != 0 && (op != "status" || a.Task == "" || a.ReportRef != "" || a.Resume || a.InspectQueue || a.AttachmentOffset != nil || a.WaitSeconds != 0 || a.AfterSequence != nil) {
+		return nil, errors.New("调度策略仅适用于 host，纯沟通仅适用于 done，确认补充需单独调用 status(taskId, reviewedRevision)")
+	}
 	if a.ReportRef != "" {
 		if op != "status" || a.Task != "" || a.Resume || a.InspectQueue || a.WaitSeconds != 0 || a.AfterSequence != nil || a.AttachmentOffset != nil {
 			return nil, errors.New("请单独使用 status(reportRef) 读取这条回报")
@@ -189,6 +196,12 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 		}
 		return n.sendMessage(ctx, thread, a)
 	case "status":
+		if a.ReviewedRevision != 0 {
+			if err := n.reviewUpdates(thread, a.Task, a.ReviewedRevision); err != nil {
+				return nil, err
+			}
+			d, _ = n.view()
+		}
 		if a.AttachmentOffset != nil && (*a.AttachmentOffset < 0 || !validID(a.Task) || a.Resume || a.InspectQueue || a.WaitSeconds != 0 || a.AfterSequence != nil) {
 			return nil, errors.New("附件分页需要 taskId 和非负 attachmentOffset，请单独查询")
 		}
@@ -212,6 +225,7 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 		}
 		for id, t := range d.Tasks {
 			if thread == d.Host.Dispatcher || thread == t.Task.Worker {
+				t.Task.DispatchMode = d.Host.DispatchMode
 				matches[id] = t.Task
 			}
 		}
@@ -359,11 +373,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 				now := time.Now().UTC()
 				var revision int
 				if from == "origin" {
-					status := "queued"
-					if a.Mode == "steer" {
-						status = "pending"
-					}
-					revision = parent.Task.addOriginUpdate(a.Text, status)
+					revision = parent.Task.addOriginUpdate(a.Text, "pending")
 					parent.Task.Updated = now
 				}
 				if from == "worker" {
@@ -371,6 +381,10 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					parent.Task.Updated = now
 				}
 				if to == "origin" {
+					if d.Host.DispatchMode == workerRequired && parent.Task.Worker == "" &&
+						(a.State == "running" || a.State == "done" && !a.CoordinationOnly) {
+						return errors.New("独立派工模式：先用 work(taskId) 绑定执行者。派工受阻请回报 needs_input，纯问候或查询可用 done 和 coordinationOnly=true")
+					}
 					if a.State == "done" || a.State == "failed" {
 						if count := len(parent.Task.OriginUpdates); count != a.OriginRevision {
 							if count == 0 {
@@ -378,6 +392,9 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 							}
 							last := parent.Task.OriginUpdates[count-1]
 							return fmt.Errorf("请按委托方最新要求验收后再回传，附 originRevision=%d。最新要求为 %q；status.originUpdates 可查全部补充", last.Revision, last.Text)
+						}
+						if a.OriginRevision > 0 {
+							d.reviewUpdates(&parent, a.OriginRevision)
 						}
 					}
 					if a.State != "" {
@@ -404,6 +421,10 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					p.Event.Summary = a.Summary
 					p.ResumeWorker, p.Event.Files = resumeWorker, files
 					p.OriginRevision = revision
+					if from == "origin" {
+						parent.recordDelivery(*p)
+						d.Tasks[a.Task] = parent
+					}
 					if a.Mode == "steer" {
 						p.ReturnKey, p.Event.ExpectedTurn = key, a.Turn
 						if p.Thread != "" {
@@ -486,6 +507,18 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 	if t, ok := d.Local[result]; ok && t.Origin == thread {
 		response.HostID = t.HostID
 		response.Notification = returnNotice
+		if a.Mode == "queue" {
+			response.Status = "submitted"
+		}
+		for _, r := range t.Rejected {
+			if r.Request == a.Key && (a.Task == "") == d.Rejected[r.ID].New {
+				response.Status, response.Detail = "rejected", rejectedDetail(r.Reason)
+				response.Notification = ""
+				break
+			}
+		}
+	} else if a.Mode == "queue" {
+		response.Status = "pending"
 	}
 	return response, nil
 }
@@ -532,11 +565,7 @@ func (n *node) accept(peer string, m submission) error {
 		} else if !ok || t.Peer != peer || t.Task.Origin != m.Origin {
 			return errAccess
 		} else if !m.Silent {
-			status := "queued"
-			if preferSteer {
-				status = "pending"
-			}
-			revision = t.Task.addOriginUpdate(m.Text, status)
+			revision = t.Task.addOriginUpdate(m.Text, "pending")
 		}
 		if err := t.Task.registerFiles(m.Files, true, false, false); err != nil {
 			return err
@@ -557,6 +586,7 @@ func (n *node) accept(peer string, m submission) error {
 				p.Event.Mode, p.Steer = "steer", &steerAttempt{}
 				p.Event.ExpectedTurn = expectedTurn
 			}
+			t.recordDelivery(*p)
 			if to == "worker" {
 				p.ResumeWorker, t.WorkerPaused = t.WorkerPaused, false
 				if t.Task.State == "paused" {
@@ -644,7 +674,14 @@ func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, e
 		return nil, errAccess
 	}
 	if t.Task.Worker != "" {
-		return fields{"taskId": a.Task, "workerThreadId": t.Task.Worker, "notification": workNotice}, nil
+		return fields{"taskId": a.Task, "workerThreadId": t.Task.Worker, "reused": true, "notification": "已复用工作会话，本次没有重复派工。新要求用 send(to=worker)。"}, nil
+	}
+	revision := len(t.Task.OriginUpdates)
+	if d.Host.DispatchMode == workerRequired && (t.Task.State == "done" || t.Task.State == "failed") && revision <= t.Task.ReviewedRevision {
+		return nil, errors.New("已结单且没有新要求，不能重复派工")
+	}
+	if d.Host.DispatchMode == workerRequired && revision != a.OriginRevision {
+		return nil, fmt.Errorf("先用 status 核对补充并把最新范围写入工作说明，然后传 originRevision=%d", revision)
 	}
 	inputs := t.Task.originFiles()
 	if !t.Task.filesReady(inputs) {
@@ -672,7 +709,11 @@ func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, e
 	if !validText(text) {
 		return nil, errors.New("无效的工作说明")
 	}
-	worker, err := n.runtime.newWorker(ctx, dir, a.Source, a.Task)
+	permissions, err := dispatcherPermissions(ctx, dispatcher)
+	if err != nil {
+		return nil, err
+	}
+	worker, err := n.runtime.newWorker(ctx, dir, a.Source, a.Task, permissions)
 	if err != nil {
 		return nil, err
 	}
@@ -682,10 +723,17 @@ func (n *node) work(ctx context.Context, dispatcher, dir string, a args) (any, e
 		if !d.Host.Enabled || d.Host.Dispatcher != dispatcher || t.Task.Worker != "" {
 			return errAccess
 		}
+		if d.Host.DispatchMode == workerRequired && (len(t.Task.OriginUpdates) != a.OriginRevision || (t.Task.State == "done" || t.Task.State == "failed") && revision <= t.Task.ReviewedRevision) {
+			return errors.New("任务已结单或要求已变更，请先重新核对任务状态")
+		}
 		t.Task.Worker = worker
 		d.reportWorkerState(&t, "running", "任务已派给独立工作会话。", time.Now().UTC())
 		d.Tasks[a.Task] = t
-		d.emit(t, "dispatcher", "worker", text, t.Task.State).Event.Files = inputs
+		p := d.emit(t, "dispatcher", "worker", text, t.Task.State)
+		p.Event.Files = inputs
+		if revision > 0 {
+			p.Event.LatestOriginUpdate = &t.Task.OriginUpdates[revision-1]
+		}
 		return nil
 	})
 	if err != nil {

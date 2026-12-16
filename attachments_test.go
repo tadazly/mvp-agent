@@ -63,8 +63,8 @@ func TestRemoteControlKeepsAttachmentSharingBoundary(t *testing.T) {
 	}))
 	result, err := host.hostControl(context.Background(), digest(l.Token), origin, a)
 	must(t, err)
-	if result.Status != "queued" {
-		t.Fatal("shared attachment was not admitted", result)
+	if result.Status != "pending" {
+		t.Fatal("shared attachment should await native admission", result)
 	}
 }
 

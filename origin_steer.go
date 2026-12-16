@@ -20,6 +20,8 @@ func (n *node) deliveryTurn(ctx context.Context, p delivery, expected string) (*
 		if _, connectErr := n.ownerRuntime.connect(ctx); connectErr == nil {
 			turn, err = lookup(&n.ownerRuntime)
 			return &n.ownerRuntime, turn, err
+		} else if p.Event.To == "dispatcher" {
+			return nil, "", fmt.Errorf("%w。%v", errOwnerUnavailable, err)
 		}
 	}
 	return nil, "", err
@@ -51,6 +53,10 @@ func (n *node) sendMessage(ctx context.Context, caller string, a args) (any, err
 	}
 	result := value.(controlResult)
 	if result.Mode != "steer" || result.Status != "pending" {
+		if result.Status == "queued" && result.Mode == "steer" {
+			d, _ := n.view()
+			result = d.nativeReceipt(key, result)
+		}
 		return result, nil
 	}
 	d, _ := n.view()
@@ -71,13 +77,27 @@ func (n *node) sendMessage(ctx context.Context, caller string, a args) (any, err
 		s := d.Controls[key]
 		result.Status, result.Turn, result.Detail = s.Status, s.Turn, s.Detail
 		if s.Status != "pending" || wait.Err() != nil {
-			return result, nil
+			return d.nativeReceipt(key, result), nil
 		}
 		select {
 		case <-wait.Done():
 		case <-changed:
 		}
 	}
+}
+
+// The legacy wire receipt "queued" selects a delivery path. Do not display
+// native admission locally until Codex has actually acknowledged the input.
+func (d *db) nativeReceipt(key string, result controlResult) controlResult {
+	if result.Status == "queued" {
+		for _, p := range d.Pending {
+			if p.Thread != "" && p.ReturnKey == key && !p.Admitted {
+				result.Status = "pending"
+				break
+			}
+		}
+	}
+	return result
 }
 
 func (d *db) steerTarget(p delivery) (task, bool) {
@@ -131,6 +151,7 @@ func (n *node) deliverSteer(ctx context.Context, p delivery) (bool, error) {
 	}
 	ready := t.filesReady(p.Event.Files)
 	if ready {
+		p.Event.requireWorker = d.Host.DispatchMode == workerRequired
 		p.Event.Files = n.localFileRefs(t.ID, p.Event.Files)
 		if p.Event.To == "dispatcher" && len(t.OriginUpdates) > 0 {
 			p.Event.LatestOriginUpdate = &t.OriginUpdates[len(t.OriginUpdates)-1]
@@ -227,15 +248,13 @@ func (n *node) finishSteer(p delivery, status, detail string) (bool, error) {
 			}
 			d.OriginAcks[key] = ack
 		} else {
+			if v.Event.From == "origin" {
+				d.finishDelivery(*v, status, detail)
+			}
 			if v.ReturnKey != "" {
 				rec := d.Controls[v.ReturnKey]
 				rec.Status, rec.Turn, rec.Detail = status, v.Steer.Turn, detail
 				d.Controls[v.ReturnKey] = rec
-			}
-			if v.OriginRevision > 0 {
-				job := d.Tasks[v.Event.Task]
-				job.Task.OriginUpdates[v.OriginRevision-1].DeliveryStatus = status
-				d.Tasks[v.Event.Task] = job
 			}
 		}
 		switch status {

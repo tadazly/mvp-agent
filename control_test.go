@@ -216,7 +216,7 @@ func TestLiveControlPinnedToTaskAndTurn(t *testing.T) {
 		t.Fatal("worker did not stay paused")
 	}
 	a.Key, a.Mode, a.Text = "continue", "queue", "continue with new input"
-	if r := call(a); r.Status != "queued" {
+	if r := call(a); r.Status != "submitted" {
 		t.Fatal(r)
 	}
 	d, _ = h.view()

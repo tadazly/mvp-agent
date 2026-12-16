@@ -102,6 +102,8 @@ func (d *db) canEnroll(invite, device string) bool {
 	return d.validInvite(invite) && (i.Paired == "" || i.Paired == device) && (!known || allowed)
 }
 
+const rotateCredential = "device_credential_revoked"
+
 func (n *node) enroll(w http.ResponseWriter, r *http.Request, c *lanConn, invite string) {
 	w.Header().Set("Connection", "close")
 	d, _ := n.view()
@@ -116,6 +118,13 @@ func (n *node) enroll(w http.ResponseWriter, r *http.Request, c *lanConn, invite
 		return
 	}
 	device := digest(p.DeviceToken)
+	if allowed, known := d.Peers[device]; validKey(p.DeviceToken) && known && !allowed && !d.Invites[invite].BlockedRenewals[device] {
+		// A fresh invitation can enroll a different credential. The normal
+		// binding check on the second request also covers lost replies.
+		// Never reactivate the old bearer or transfer its assignments.
+		http.Error(w, rotateCredential, http.StatusConflict)
+		return
+	}
 	if !validKey(p.DeviceToken) || !d.canEnroll(invite, device) {
 		denyLAN(w, r, http.StatusForbidden)
 		return
@@ -182,6 +191,12 @@ func (n *node) managePeers(d db, a args) (any, error) {
 			for k, i := range d.Invites {
 				if i.Paired == id {
 					delete(d.Invites, k)
+				} else if i.Paired == "" {
+					if i.BlockedRenewals == nil {
+						i.BlockedRenewals = map[string]bool{}
+					}
+					i.BlockedRenewals[id] = true
+					d.Invites[k] = i
 				}
 			}
 			return nil

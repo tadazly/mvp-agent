@@ -278,6 +278,7 @@ type threadInfo struct {
 	} `json:"status"`
 }
 type threadResult struct {
+	permissionSnapshot
 	Thread threadInfo `json:"thread"`
 }
 
@@ -336,8 +337,11 @@ func (c *codexClient) history(ctx context.Context, dir, query, cursor string) (a
 	err := c.call(ctx, "thread/list", p, &r)
 	return r, err
 }
-func (c *codexClient) newWorker(ctx context.Context, dir, source, taskID string) (string, error) {
+func (c *codexClient) newWorker(ctx context.Context, dir, source, taskID string, permissions *permissionSnapshot) (string, error) {
 	p := fields{"cwd": dir}
+	if err := permissions.apply(p, false); err != nil {
+		return "", err
+	}
 	method := "thread/start"
 	if source != "" {
 		method = "thread/fork"
@@ -351,22 +355,15 @@ func (c *codexClient) newWorker(ctx context.Context, dir, source, taskID string)
 	if !validID(r.Thread.ID) || r.Thread.ID == source {
 		return "", errors.New("Codex 未返回独立的工作会话")
 	}
+	if err := permissions.check(&r.permissionSnapshot); err != nil {
+		return "", err
+	}
 	// Name the empty draft before publishing its ID, so a cold App Server
 	// can recover it even if we stop before its first instruction is queued.
 	if err := c.call(ctx, "thread/name/set", fields{"threadId": r.Thread.ID, "name": "MVP 工作 " + taskID}, nil); err != nil {
 		return "", err
 	}
 	return r.Thread.ID, nil
-}
-func (c *codexClient) wakeWorker(ctx context.Context, id string) (bool, error) {
-	t, err := c.info(ctx, id)
-	if err != nil {
-		return false, err
-	}
-	if t.Status.Type != "notLoaded" {
-		return false, nil
-	}
-	return true, c.call(ctx, "thread/resume", fields{"threadId": id, "excludeTurns": true}, nil)
 }
 
 func (e envelope) message() string {
@@ -376,6 +373,13 @@ func (e envelope) message() string {
 	body, _ := json.Marshal(e)
 	var header string
 	switch {
+	case e.requireWorker && e.From == "origin" && e.To == "dispatcher":
+		header = "独立派工模式。你只做调度、协调、验收和回报。先查 status(taskId)，核对来源、最新要求和共享资源冲突。执行类任务必须用 work(taskId, text, originRevision) 绑定一名执行者，已有 workerThreadId 用 send(to=worker) 续派。自己不要做开发、构建或测试。派完即结束本轮等回报。已处理的旧消息不要重复执行。纯沟通可直接答复。"
+		if e.NewTask {
+			header = "新的独立委托。" + header
+		}
+	case e.requireWorker && e.To == "worker":
+		header = "本任务的工作指示。你是本单执行者。先查 status(taskId) 核对原始目标、全部补充与交接范围，避免重复已完成步骤。负责执行、验证、保留交付证据及清理自己创建的临时文件。进度用 status_only，阻塞和交付用 send(taskId, requestId, text) 回报主调度。"
 	case e.NewTask && e.From == "origin" && e.To == "dispatcher":
 		header = "新的独立委托，请按本条 taskId 接单。"
 	case e.To == "worker":

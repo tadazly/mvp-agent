@@ -122,6 +122,13 @@ func pinned(l link) *http.Client {
 	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+type httpFailure struct {
+	code    int
+	message string
+}
+
+func (e *httpFailure) Error() string { return fmt.Sprintf("HTTP %d: %s", e.code, e.message) }
+
 func post(ctx context.Context, client *http.Client, base, route, token string, in, out any) error {
 	b, err := json.Marshal(in)
 	if err != nil {
@@ -140,7 +147,7 @@ func post(ctx context.Context, client *http.Client, base, route, token string, i
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1600))
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return &httpFailure{resp.StatusCode, strings.TrimSpace(string(msg))}
 	}
 	if out != nil {
 		if req.URL.Scheme == "https" {
@@ -236,6 +243,20 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 	if d.Host.Enabled && d.Host.Dispatcher != thread {
 		return nil, errors.New("已有主调度，请先由原调度停止共享")
 	}
+	mode := d.Host.DispatchMode
+	if a.DispatchMode != "" {
+		if a.Stop || a.ListPeers || a.RevokePeerID != "" || a.AllowFrom != nil ||
+			(a.DispatchMode != workerRequired && a.DispatchMode != "manual") {
+			return nil, errors.New("dispatchMode 仅支持 worker_required 或 manual，请与管理操作分开调用")
+		}
+		mode = a.DispatchMode
+		if d.Host.Enabled && a.Workspace == "" && a.Listen == "" {
+			if err := n.update(func(d *db) error { d.Host.DispatchMode = mode; return nil }); err != nil {
+				return nil, err
+			}
+			return fields{"sharing": true, "dispatchMode": mode, "dispatcherThreadId": thread}, nil
+		}
+	}
 	if a.ListPeers || a.RevokePeerID != "" {
 		if thread != d.Host.Dispatcher {
 			return nil, errAccess
@@ -327,7 +348,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 	code, token, proofKey := newPairCode(n.lan.address)
 	expires := time.Now().UTC().Add(10 * time.Minute)
 	err = n.update(func(d *db) error {
-		d.Host = hostConfig{Dispatcher: thread, Workspace: dir, Listen: n.lan.address, Enabled: true, AllowFrom: rules}
+		d.Host = hostConfig{Dispatcher: thread, Workspace: dir, Listen: n.lan.address, Enabled: true, AllowFrom: rules, DispatchMode: mode}
 		d.retireWatches()
 		for i, p := range d.Pending {
 			if p.Event.To == "dispatcher" {
@@ -357,7 +378,7 @@ func (n *node) host(ctx context.Context, thread string, a args) (any, error) {
 	if !created && a.AllowFrom != nil {
 		n.lan.guard.enforce(rules, "")
 	}
-	return fields{"dispatcherThreadId": thread, "listen": n.lan.address, "workspace": dir, "expires": expires, "code": code, "allowFrom": rules}, nil
+	return fields{"dispatcherThreadId": thread, "listen": n.lan.address, "workspace": dir, "expires": expires, "code": code, "allowFrom": rules, "dispatchMode": mode}, nil
 }
 func (n *node) pair(ctx context.Context, thread string, a args) (any, error) {
 	n.pairMu.Lock()
@@ -378,8 +399,24 @@ func (n *node) pair(ctx context.Context, thread string, a args) (any, error) {
 	}
 	next := offered
 	next.Token = digest(string(seed) + offered.Pin)
-	if err = post(ctx, pinned(next), next.URL, "/v1/pair", offered.Token, fields{"deviceToken": next.Token}, nil); err != nil {
-		return nil, err
+	d, _ := n.view()
+	if existing, ok := d.Hosts[offered.Pin]; ok {
+		next.Token = existing.Link.Token
+	}
+	enroll := func() error {
+		return post(ctx, pinned(next), next.URL, "/v1/pair", offered.Token, fields{"deviceToken": next.Token}, nil)
+	}
+	if err = enroll(); err != nil {
+		var f *httpFailure
+		if !errors.As(err, &f) || f.code != http.StatusConflict || f.message != rotateCredential {
+			return nil, err
+		}
+		// Deterministic for retries of this one invitation, even after a
+		// dropped response. Other hosts and the device seed remain unchanged.
+		next.Token = digest("mvp-agent/re-enroll\x00" + string(seed) + offered.Pin + offered.Token)
+		if err = enroll(); err != nil {
+			return nil, err
+		}
 	}
 	return n.selectHost(thread, next.Pin, a.Name, &next)
 }

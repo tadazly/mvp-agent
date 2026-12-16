@@ -68,7 +68,7 @@ func launchService(ctx context.Context, bin string, argv []string, dir string) e
 	// CLI locations and configuration when a desktop or SSH login overrides them.
 	for _, name := range []string{
 		"HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
-		"CODEX_HOME", "MVP_AGENT_CODEX", "MVP_AGENT_CODEX_SOCKET", "SSH_AUTH_SOCK",
+		"CODEX_HOME", "MVP_AGENT_CODEX", "MVP_AGENT_CODEX_SOCKET", inheritFromEnv, "SSH_AUTH_SOCK",
 		"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
 		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
 	} {

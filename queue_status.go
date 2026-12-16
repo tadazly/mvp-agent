@@ -23,16 +23,27 @@ type queueHead struct {
 // Return only queue metadata for this task. The shared dispatcher's
 // conversation, other tasks, file paths and report bodies stay private.
 type queueSnapshot struct {
-	ID         string         `json:"taskId"`
-	Origin     *queueHead     `json:"origin,omitempty"`
-	Dispatcher *queueHead     `json:"dispatcher,omitempty"`
-	Worker     *queueHead     `json:"worker,omitempty"`
-	Recovery   *queueRecovery `json:"lastQueueRecovery,omitempty"`
+	Deliveries       []deliveryReceipt `json:"recentDeliveries,omitempty"`
+	WorkerBound      *bool             `json:"workerBound,omitempty"`
+	ReviewedRevision int               `json:"reviewedRevision,omitempty"`
+	ID               string            `json:"taskId"`
+	Origin           *queueHead        `json:"origin,omitempty"`
+	Dispatcher       *queueHead        `json:"dispatcher,omitempty"`
+	Worker           *queueHead        `json:"worker,omitempty"`
+	Recovery         *queueRecovery    `json:"lastQueueRecovery,omitempty"`
 }
 
 // Keep peer-supplied strings out of the status result except for IDs
 // and the documented stages. A missing/invalid reply is never an empty queue.
 func (s queueSnapshot) validHost(id string) bool {
+	if len(s.Deliveries) > receiptLimit || s.ReviewedRevision < 0 {
+		return false
+	}
+	for _, r := range s.Deliveries {
+		if !r.valid() {
+			return false
+		}
+	}
 	if s.ID != id || s.Origin != nil {
 		return false
 	}
@@ -57,6 +68,12 @@ func (s queueSnapshot) validHost(id string) bool {
 
 func (d db) queueSnapshot(t task, hosted bool) queueSnapshot {
 	s := queueSnapshot{ID: t.ID, Recovery: t.LastQueueRecovery}
+	if hosted {
+		bound := t.Worker != ""
+		s.WorkerBound = &bound
+		s.Deliveries = d.Tasks[t.ID].Deliveries
+		s.ReviewedRevision = t.ReviewedRevision
+	}
 	for _, p := range d.Pending {
 		if p.Event.Task != t.ID || p.Thread == "" || p.Peer != "" || p.Steer != nil {
 			continue
@@ -144,6 +161,7 @@ func (n *node) inspectQueue(ctx context.Context, thread string, a args) (queueRe
 		return result, nil
 	}
 	if t, ok := d.Tasks[a.Task]; ok && (thread == d.Host.Dispatcher || thread == t.Task.Worker) {
+		t.Task.DispatchMode = d.Host.DispatchMode
 		if thread == d.Host.Dispatcher {
 			t.Task.Watches = d.taskWatches(thread, a.Task)
 		}

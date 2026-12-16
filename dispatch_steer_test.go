@@ -133,7 +133,7 @@ func TestFirstSendSteersBusyDispatcherOrQueuesOnce(t *testing.T) {
 			must(t, err)
 			r := v.(controlResult)
 			if test.mode == "queue" {
-				if r.Mode != "queue" || r.Status != "queued" {
+				if r.Mode != "queue" || r.Status != "submitted" {
 					t.Fatal(r)
 				}
 			} else {

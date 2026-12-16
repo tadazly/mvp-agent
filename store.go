@@ -95,11 +95,12 @@ func readJSON(path string, v any) error {
 }
 
 type hostConfig struct {
-	Dispatcher string
-	Workspace  string
-	Listen     string
-	Enabled    bool
-	AllowFrom  []netip.Prefix `json:",omitempty"`
+	DispatchMode string `json:",omitempty"`
+	Dispatcher   string
+	Workspace    string
+	Listen       string
+	Enabled      bool
+	AllowFrom    []netip.Prefix `json:",omitempty"`
 }
 
 type link struct {
@@ -109,23 +110,26 @@ type link struct {
 }
 
 type task struct {
-	ID                  string         `json:"taskId"`
-	HostID              string         `json:"hostId,omitempty"`
-	Origin              string         `json:"originThreadId,omitempty"`
-	Worker              string         `json:"workerThreadId,omitempty"`
-	Goal                string         `json:"goal"`
-	State               string         `json:"state"`
-	Last                string         `json:"lastMessage"`
-	LastSummary         string         `json:"lastSummary,omitempty"`
-	LastReportRef       string         `json:"lastReportRef,omitempty"`
-	Updated             time.Time      `json:"updatedAt"`
-	WorkerReport        *report        `json:"workerReport,omitempty"`
-	OriginUpdates       []originUpdate `json:"originUpdates,omitempty"`
-	NotificationsPaused bool           `json:"notificationsPaused,omitempty"`
-	LastQueueRecovery   *queueRecovery `json:"lastQueueRecovery,omitempty"`
-	Sequence            uint64         `json:"reportSequence,omitempty"`
-	ReportFiles         []string       `json:"reportAttachmentIds,omitempty"`
-	Attachments         []attachment   `json:"attachments,omitempty"`
+	Rejected            []rejectedNotice `json:"rejectedMessages,omitempty"`
+	ReviewedRevision    int              `json:"reviewedRevision,omitempty"`
+	DispatchMode        string           `json:"dispatchMode,omitempty"` // Local status projection only.
+	ID                  string           `json:"taskId"`
+	HostID              string           `json:"hostId,omitempty"`
+	Origin              string           `json:"originThreadId,omitempty"`
+	Worker              string           `json:"workerThreadId,omitempty"`
+	Goal                string           `json:"goal"`
+	State               string           `json:"state"`
+	Last                string           `json:"lastMessage"`
+	LastSummary         string           `json:"lastSummary,omitempty"`
+	LastReportRef       string           `json:"lastReportRef,omitempty"`
+	Updated             time.Time        `json:"updatedAt"`
+	WorkerReport        *report          `json:"workerReport,omitempty"`
+	OriginUpdates       []originUpdate   `json:"originUpdates,omitempty"`
+	NotificationsPaused bool             `json:"notificationsPaused,omitempty"`
+	LastQueueRecovery   *queueRecovery   `json:"lastQueueRecovery,omitempty"`
+	Sequence            uint64           `json:"reportSequence,omitempty"`
+	ReportFiles         []string         `json:"reportAttachmentIds,omitempty"`
+	Attachments         []attachment     `json:"attachments,omitempty"`
 
 	Watches              []subagentWatch `json:"subagentWatches,omitempty"` // Dispatcher status response only.
 	AttachmentCount      int             `json:"attachmentCount,omitempty"`
@@ -155,6 +159,7 @@ func (t *task) addOriginUpdate(text, status string) int {
 // The peer credential hash is durable host metadata, never part of a task response.
 type assignment struct {
 	Task         task
+	Deliveries   []deliveryReceipt `json:",omitempty"`
 	Peer         string
 	WorkerPaused bool `json:",omitempty"`
 }
@@ -177,7 +182,8 @@ type envelope struct {
 
 	Subagent *subagentRound `json:"subagent,omitempty"` // Local notifications only.
 
-	senderName string // Receiver's own pairing label, never accepted from the network.
+	senderName    string // Receiver's own pairing label, never accepted from the network.
+	requireWorker bool   // Set only by the receiving host when building a local prompt.
 }
 
 type delivery struct {
@@ -218,9 +224,10 @@ type controlReceipt struct {
 	Detail      string `json:",omitempty"`
 }
 type inviteRecord struct {
-	Expires  time.Time
-	Paired   string
-	ProofKey string `json:",omitempty"`
+	BlockedRenewals map[string]bool `json:",omitempty"`
+	Expires         time.Time
+	Paired          string
+	ProofKey        string `json:",omitempty"`
 }
 type db struct {
 	Host          hostConfig
@@ -241,6 +248,7 @@ type db struct {
 	Received      map[string]bool
 	OriginAcks    map[string]originAck `json:",omitempty"` // Unsent decisions keyed by host and remote event.
 	Outbox        []submission
+	Rejected      map[string]submission `json:",omitempty"`
 	Pending       []delivery
 }
 
