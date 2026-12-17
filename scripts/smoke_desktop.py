@@ -77,7 +77,7 @@ class Client:
 
 
 def main():
-    binary, cli = [Path(p).resolve(strict=True) for p in sys.argv[1:]]
+    binary, cli = [Path(p).resolve(strict=True) for p in sys.argv[1:3]]
     with tempfile.TemporaryDirectory(prefix=".mvp-", dir=Path.home()) as folder, ExitStack() as stack:
         root = Path(folder)
         bridge = root / ("mvp-codex-desktop" + binary.suffix)
@@ -118,12 +118,17 @@ def main():
         hostenv = dict(env, MVP_AGENT_HOME=str(root / "host"), MVP_AGENT_INHERIT_PERMISSIONS_FROM=dispatcher,
                        MVP_AGENT_CODEX_SOCKET=str(home / "mvp-desktop/owner.sock"))
         host = mcp(hostenv)
-        origin = mcp(dict(env, MVP_AGENT_HOME=str(root / "origin")))
+        # The origin uses a private runtime so reports must reach the native queue.
+        originenv = dict(env, MVP_AGENT_HOME=str(root / "origin"), MVP_AGENT_CODEX_SOCKET=str(home / "unused.sock"))
+        # A CLI that exits on 'app-server' simulates a broken local installation.
+        origin = mcp(dict(originenv, MVP_AGENT_CODEX=str(binary)))
         code = host.tool(dispatcher, "host", workspace=folder, listen="127.0.0.1:0", dispatchMode="worker_required")["code"]
         state = json.loads(service(hostenv, "status"))
         assert state["dispatcherRuntime"] == "active" and state["workerPermissions"] == "inherit", state
         print("PASS service: active, inherit")
-        caller = str(uuid.uuid4())
+        caller = ui.call("thread/start", {"cwd": folder})["thread"]["id"]
+        caller_turn = ui.call("turn/start", {"threadId": caller, "input": [{"type": "text", "text": "mock origin"}]})["turn"]["id"]
+        http.seen.get(timeout=12)
         origin.tool(caller, "pair", code=code)
         task = None
         for rev, text in enumerate(("first-message-123", "additional-message-456")):
@@ -171,6 +176,64 @@ def main():
             time.sleep(0.1)
         assert state["dispatcherRuntime"] == "idle", state
         print("PASS original dispatcher returned to idle")
+        progress = host.tool(dispatcher, "send", taskId=task, text="compiling", state="running",
+                             requestId=str(uuid.uuid4()), reportKind="progress", mode="status_only")
+        assert progress["deliveryStatus"] == "recorded", progress
+        report = dict(taskId=task, text="result ready", state="done", originRevision=1,
+                      requestId=str(uuid.uuid4()), mode="status_only")
+        sent = host.tool(dispatcher, "send", **report)
+        assert sent["mode"] == "steer", sent
+        for _ in range(80):
+            receipts = host.tool(dispatcher, "status", taskId=task)["reportDeliveries"]
+            if len(receipts) == 1 and receipts[0]["stage"] == "delayed":
+                break
+            time.sleep(0.15)
+        else:
+            raise RuntimeError((sent, receipts, service(originenv, "status")))
+        runtime = json.loads(service(originenv, "status"))["codexRuntime"]
+        assert runtime["state"] == "initialize_failed" and Path(runtime["codexPath"]).samefile(binary), runtime
+        print("PASS failed origin handshake reported as delayed, not admitted")
+        if "--wait-alert" in sys.argv[3:]:
+            # The interrupt above can pause this task. Wait for earlier steer
+            # events to settle before explicitly resuming this test dispatcher.
+            for _ in range(50):
+                info = host.tool(dispatcher, "status", taskId=task, inspectQueue=True)
+                if not info["localQueue"].get("dispatcher"):
+                    break
+                time.sleep(0.2)
+            print("dispatcher after interrupt", info.get("notificationsPaused", False), info["localQueue"].get("dispatcher"))
+            if info.get("notificationsPaused"):
+                host.tool(dispatcher, "status", taskId=task, resume=True)
+            for _ in range(75):
+                receipt = host.tool(dispatcher, "status", taskId=task)["reportDeliveries"][0]
+                if receipt.get("alertedAt"):
+                    queue_items = ui.call("thread/queue/list", {"threadId": dispatcher})["data"]
+                    turns = ui.call("thread/turns/list", {"threadId": dispatcher, "limit": 2, "itemsView": "full", "sortDirection": "desc"})["data"]
+                    if "回报投递告警" in json.dumps([queue_items, turns], ensure_ascii=False):
+                        break
+                time.sleep(1)
+            else:
+                info = host.tool(dispatcher, "status", taskId=task, inspectQueue=True)
+                raise RuntimeError(("missing dispatcher warning", receipt, info["localQueue"], info.get("notificationsPaused"), service(hostenv, "status")))
+            print("PASS prolonged disconnect surfaced in dispatcher Codex")
+        service(originenv, "stop")
+        origin = mcp(originenv)
+        origin.tool(caller, "hosts")
+        for _ in range(80):
+            receipts = host.tool(dispatcher, "status", taskId=task)["reportDeliveries"]
+            if len(receipts) == 1 and receipts[0]["stage"] == "admitted":
+                break
+            time.sleep(0.15)
+        else:
+            raise RuntimeError((sent, receipts, service(originenv, "status")))
+        replay = host.tool(dispatcher, "send", **report)
+        assert replay["deliveryStatus"] == "admitted" and replay["reportDelivery"] == receipts[0], replay
+        assert replay["reportDelivery"]["eventId"] == sent["reportDelivery"]["eventId"]
+        assert json.loads(service(originenv, "status"))["codexRuntime"]["state"] == "connected"
+        queued = ui.call("thread/queue/list", {"threadId": caller})["data"]
+        assert len(queued) == 1 and "result ready" in json.dumps(queued), queued
+        print("PASS silent progress and exactly one admitted completion visible to the origin")
+        ui.call("turn/interrupt", {"threadId": caller, "turnId": caller_turn})
 
 
 if __name__ == "__main__":

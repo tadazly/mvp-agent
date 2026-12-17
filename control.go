@@ -13,14 +13,15 @@ type controlRequest struct {
 }
 
 type controlResult struct {
-	Task          string   `json:"taskId"`
-	HostID        string   `json:"hostId,omitempty"`
-	Mode          string   `json:"mode"`
-	Status        string   `json:"deliveryStatus"`
-	Turn          string   `json:"turnId,omitempty"`
-	Detail        string   `json:"detail,omitempty"`
-	Notification  string   `json:"notification,omitempty"`
-	AttachmentIDs []string `json:"attachmentIds,omitempty"`
+	Report        *reportDelivery `json:"reportDelivery,omitempty"`
+	Task          string          `json:"taskId"`
+	HostID        string          `json:"hostId,omitempty"`
+	Mode          string          `json:"mode"`
+	Status        string          `json:"deliveryStatus"`
+	Turn          string          `json:"turnId,omitempty"`
+	Detail        string          `json:"detail,omitempty"`
+	Notification  string          `json:"notification,omitempty"`
+	AttachmentIDs []string        `json:"attachmentIds,omitempty"`
 }
 
 func (n *node) control(ctx context.Context, caller string, a args) (any, error) {

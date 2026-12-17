@@ -10,19 +10,29 @@ const originSteerHeader = "Mvp-Agent-Origin-Steer"
 const originSteerProtocol = "2"
 
 type originAck struct {
-	ID     string `json:"eventId"`
-	Status string `json:"deliveryStatus,omitempty"`
-	Turn   string `json:"turnId,omitempty"`
-	Detail string `json:"detail,omitempty"`
+	Tracked bool   `json:"tracked,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	ID      string `json:"eventId"`
+	Status  string `json:"deliveryStatus,omitempty"`
+	Turn    string `json:"turnId,omitempty"`
+	Detail  string `json:"detail,omitempty"`
 }
 
 func (a originAck) valid() bool {
 	if !validID(a.ID) || a.Turn != "" && !validID(a.Turn) || len(a.Detail) > 2048 {
 		return false
 	}
+	if a.Status == "delayed" {
+		return a.Tracked && a.Turn == "" && a.Detail == "" && (a.Reason == "disconnected" || a.Reason == "queue_error")
+	}
+	if a.Reason != "" {
+		return false
+	}
 	switch a.Status {
 	case "":
-		return a.Turn == "" && a.Detail == ""
+		return !a.Tracked && a.Turn == "" && a.Detail == ""
+	case "admitted", "received":
+		return a.Tracked && a.Turn == "" && a.Detail == ""
 	case "queued":
 		return true
 	case "applied", "unconfirmed":
@@ -49,16 +59,42 @@ func (n *node) originDecisionOutstanding(l link, id string) bool {
 // The authenticated peer can complete only its own outstanding event.
 // Provisional receipts leave the original report available for replay.
 func (n *node) acknowledgeDelivery(peer string, a originAck) error {
+	if !a.valid() {
+		return errors.New("无效的回报回执")
+	}
 	d, _ := n.view()
 	if d.pendingIndex(a.ID, peer) < 0 {
-		return nil
+		// The payload leaves the transport queue on fallback. Only the
+		// original peer can advance its receiver-side queue after that.
+		key, open := d.OpenReports[a.ID]
+		if !open || !a.Tracked || (a.Status != "admitted" && a.Status != "delayed") ||
+			d.Tasks[d.Receipts[key].Task].Peer != peer {
+			return nil
+		}
 	}
 	return n.update(func(d *db) error {
 		i := d.pendingIndex(a.ID, peer)
 		if i < 0 {
+			if a.Tracked && (a.Status == "admitted" || a.Status == "delayed") {
+				d.advanceReport(peer, a)
+			}
 			return nil
 		}
 		p := d.Pending[i]
+		if a.Tracked && p.Event.Mode != "steer" && p.Event.Mode != "queue" {
+			return errors.New("此消息无需聊天接收回执")
+		}
+		if peer == "" {
+			if !p.Admitted {
+				d.reportAdmission(p)
+			}
+		} else if a.Status == "received" {
+			if p.Event.Mode != "steer" {
+				return errors.New("排队消息无需引导前回执")
+			}
+			d.advanceReport(peer, a)
+			return nil
+		}
 		if p.ReturnKey != "" {
 			rec := d.Controls[p.ReturnKey]
 			if a.Status == "" {
@@ -73,9 +109,10 @@ func (n *node) acknowledgeDelivery(peer string, a originAck) error {
 			}
 			rec.Status, rec.Turn, rec.Detail = a.Status, a.Turn, a.Detail
 			d.Controls[p.ReturnKey] = rec
-		} else if a.Status != "" {
+		} else if a.Status != "" && !(a.Tracked && p.Event.Mode == "queue" && (a.Status == "queued" || a.Status == "admitted" || a.Status == "delayed")) {
 			return errors.New("此消息无需引导回执")
 		}
+		d.advanceReport(peer, a)
 		if a.Status != "unconfirmed" {
 			d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
 		}

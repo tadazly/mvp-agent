@@ -204,6 +204,8 @@ func (n *node) markEvent(id string, admitted bool) error {
 				d.Pending[i].Attempted = true
 				d.Pending[i].Admitted = admitted
 				if admitted {
+					d.Pending[i].DeliveryError = ""
+					d.reportAdmission(p)
 					d.finishDelivery(p, "admitted", "")
 				}
 				break
@@ -317,7 +319,7 @@ func (n *node) deliver(ctx context.Context, p delivery) (bool, error) {
 	}); err != nil || !send {
 		return false, err
 	}
-	if p.Event.To == "dispatcher" && p.Event.Subagent == nil {
+	if p.Event.To == "dispatcher" && p.Event.Subagent == nil && p.Event.From != "delivery" {
 		d, _ := n.view()
 		updates := d.Tasks[p.Event.Task].Task.OriginUpdates
 		if len(updates) > 0 {
@@ -358,6 +360,10 @@ func (n *node) markObserved(p delivery, turn string) error {
 	}
 	return n.update(func(d *db) error {
 		if i := d.pendingIndex(p.Event.ID, ""); i >= 0 && d.Pending[i].Thread == p.Thread {
+			if !d.Pending[i].Admitted {
+				d.reportAdmission(d.Pending[i])
+			}
+			d.Pending[i].DeliveryError = ""
 			d.Pending[i].Admitted = true
 			d.Pending[i].ObservedTurn = turn
 		}
@@ -373,6 +379,9 @@ func (n *node) recoverDelivery(p delivery, turn string) error {
 		i := d.pendingIndex(p.Event.ID, "")
 		if i < 0 || d.Pending[i].Thread != p.Thread {
 			return nil
+		}
+		if !d.Pending[i].Admitted {
+			d.reportAdmission(d.Pending[i])
 		}
 		d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
 		rec := &queueRecovery{Event: p.Event.ID, Turn: turn, To: p.Event.To, At: time.Now().UTC()}
@@ -425,6 +434,9 @@ func (n *node) pauseNotifications(p delivery) error {
 		for i, v := range d.Pending {
 			if v.Event.ID != p.Event.ID {
 				continue
+			}
+			if !v.Admitted {
+				d.reportAdmission(v)
 			}
 			d.Pending = append(d.Pending[:i], d.Pending[i+1:]...)
 			if p.Event.To == "origin" {
@@ -509,7 +521,14 @@ func (d *db) deliveryHeads() []delivery {
 func (n *node) deliveries(ctx context.Context) {
 	retries := map[string]retry{}
 	var previous <-chan struct{}
+	var nextAlertCheck time.Time
 	for ctx.Err() == nil {
+		if now := time.Now().UTC(); !now.Before(nextAlertCheck) {
+			if err := n.alertReports(now); err != nil {
+				log.Printf("投递告警保存失败: %v", err)
+			}
+			nextAlertCheck = now.Add(5 * time.Second)
+		}
 		d, ch := n.view()
 		// Cancellation or a change of dispatcher can retire a delivery
 		// outside this loop. Discard its cached retry and rollout offset.
@@ -533,6 +552,11 @@ func (n *node) deliveries(ctx context.Context) {
 			c, cancel := context.WithTimeout(ctx, 25*time.Second)
 			done, err := n.deliver(c, p)
 			cancel()
+			if err != nil && ctx.Err() == nil {
+				if saveErr := n.reportQueueError(p, err); saveErr != nil {
+					log.Printf("投递错误回执保存失败: %v", saveErr)
+				}
+			}
 			if done && err == nil {
 				delete(n.rollouts, p.Event.ID)
 				delete(retries, p.Event.ID)
@@ -555,7 +579,9 @@ func (n *node) serveLocal(token string, stop context.CancelFunc) http.Handler {
 			n.hostMu.Lock()
 			listening := n.lan != nil
 			n.hostMu.Unlock()
-			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true, "subagentWatch": true, "reportSummaries": true, "dispatchPolicy": true})
+			response(w, fields{"version": version, "pid": os.Getpid(), "listening": listening, "pairProtocol": 2, "multiHost": true, "lanProtection": 1, "originSteer": true, "queueInspection": true, "subagentWatch": true, "reportSummaries": true, "dispatchPolicy": true, "reportReceipts": true})
+		case r.Method == "POST" && r.URL.Path == "/report-runtime":
+			response(w, n.runtime.diagnostics())
 		case r.Method == "POST" && r.URL.Path == "/dispatcher-runtime":
 			d, _ := n.view()
 			status := "disabled"
@@ -761,6 +787,7 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 		SubagentWatch   bool
 		ReportSummaries bool
 		DispatchPolicy  bool
+		ReportReceipts  bool
 	}
 	if err := post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health); err != nil {
 		return nil, err
@@ -770,6 +797,9 @@ func callNode(ctx context.Context, dir, op, thread string, a args) (any, error) 
 	}
 	if !health.DispatchPolicy && (a.DispatchMode != "" || a.CoordinationOnly || a.ReviewedRevision != 0) {
 		return nil, fmt.Errorf("当前后台 %s 不支持独立派工策略，请重启新版后台", health.Version)
+	}
+	if !health.ReportReceipts && (a.ReportKind != "" || a.SilentByRequest || a.promoteReport()) {
+		return nil, fmt.Errorf("后台 %s 不支持重要回报保护。请省略 mode 主动发送，或交接在途工作后重启新版后台", health.Version)
 	}
 	if op == "send" && a.Mode == "steer" && a.To == "origin" && !health.OriginSteer {
 		return nil, fmt.Errorf("当前后台 %s 不支持引导委托聊天，请重新加载新版后台", health.Version)
@@ -805,8 +835,9 @@ func serviceInfo(dir string) (any, error) {
 	defer cancel()
 	e, probeErr := findNode(ctx, dir)
 	var health struct {
-		Listening bool
-		Version   string
+		Listening      bool
+		Version        string
+		ReportReceipts bool
 	}
 	if probeErr == nil {
 		probeErr = post(ctx, localHTTP, e.URL, "/health", e.Token, fields{}, &health)
@@ -836,6 +867,14 @@ func serviceInfo(dir string) (any, error) {
 	}
 	sort.Strings(threads)
 	result := fields{"running": probeErr == nil, "version": health.Version, "listening": health.Listening, "sharing": s.Host.Enabled, "dispatcherThreadId": s.Host.Dispatcher, "listen": s.Host.Listen, "paired": len(s.Hosts) > 0, "pairedHostCount": len(s.Hosts), "outgoing": len(s.Outbox), "pending": len(s.Pending), "pendingThreads": threads, "recentErrors": issues}
+	result["reportReceipts"] = health.ReportReceipts
+	result["unconfirmedReports"] = len(s.OpenReports)
+	if probeErr == nil && health.ReportReceipts {
+		var runtime fields
+		if post(ctx, localHTTP, e.URL, "/report-runtime", e.Token, fields{}, &runtime) == nil {
+			result["codexRuntime"] = runtime
+		}
+	}
 	if s.Host.Enabled {
 		result["dispatchMode"] = s.Host.DispatchMode
 		// Inspect the service's socket, even when the shell running status

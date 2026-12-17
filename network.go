@@ -570,6 +570,9 @@ func (n *node) stream(w http.ResponseWriter, r *http.Request, peer string) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctl := http.NewResponseController(w)
 	supportsSteer := r.Header.Get(originSteerHeader) == originSteerProtocol
+	if r.Header.Get(reportProtocol) == "1" {
+		w.Header().Set(reportProtocol, "1")
+	}
 	if supportsSteer {
 		w.Header().Set(originSteerHeader, originSteerProtocol)
 	}
@@ -643,6 +646,7 @@ func (n *node) subscribe(ctx context.Context, l link) error {
 	req.Header.Set(fileProtocol, "1")
 	req.Header.Set(fileBudgetHeader, strconv.Itoa(maxTaskFiles))
 	req.Header.Set(originSteerHeader, originSteerProtocol)
+	req.Header.Set(reportProtocol, "1")
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -675,10 +679,11 @@ func (n *node) subscribe(ctx context.Context, l link) error {
 		if err = json.Unmarshal([]byte(value), &e); err != nil {
 			return err
 		}
-		if err = n.receive(l, e); err != nil {
+		tracked := resp.Header.Get(reportProtocol) == "1" && (e.Mode == "queue" || e.Mode == "steer")
+		if err = n.receiveReport(l, e, tracked); err != nil {
 			return err
 		}
-		if e.Mode == "steer" && n.originDecisionOutstanding(l, e.ID) {
+		if (tracked || e.Mode == "steer") && n.originDecisionOutstanding(l, e.ID) {
 			// The receiver will acknowledge the actual decision from its outbox.
 			continue
 		}

@@ -52,7 +52,7 @@ func (n *node) sendMessage(ctx context.Context, caller string, a args) (any, err
 		return nil, err
 	}
 	result := value.(controlResult)
-	if result.Mode != "steer" || result.Status != "pending" {
+	if result.Mode != "steer" || result.Status != "pending" && result.Status != "received" {
 		if result.Status == "queued" && result.Mode == "steer" {
 			d, _ := n.view()
 			result = d.nativeReceipt(key, result)
@@ -89,6 +89,9 @@ func (n *node) sendMessage(ctx context.Context, caller string, a args) (any, err
 // The legacy wire receipt "queued" selects a delivery path. Do not display
 // native admission locally until Codex has actually acknowledged the input.
 func (d *db) nativeReceipt(key string, result controlResult) controlResult {
+	if d.Receipts[key].Report != nil {
+		return d.withReport(key, result)
+	}
 	if result.Status == "queued" {
 		for _, p := range d.Pending {
 			if p.Thread != "" && p.ReturnKey == key && !p.Admitted {
@@ -242,11 +245,8 @@ func (n *node) finishSteer(p delivery, status, detail string) (bool, error) {
 		v := &d.Pending[i]
 		if v.Event.To == "origin" {
 			ack := originAck{ID: v.Steer.RemoteID, Turn: v.Steer.Turn, Status: status, Detail: fmt.Sprintf("%.380s", detail)}
-			key := receivedKey(d.Local[v.Event.Task].HostID, ack.ID)
-			if d.OriginAcks == nil {
-				d.OriginAcks = map[string]originAck{}
-			}
-			d.OriginAcks[key] = ack
+			ack.Tracked = v.RemoteReport != ""
+			d.putOriginAck(d.Local[v.Event.Task].HostID, ack)
 		} else {
 			if v.Event.From == "origin" {
 				d.finishDelivery(*v, status, detail)

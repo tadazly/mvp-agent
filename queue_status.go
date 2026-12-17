@@ -14,10 +14,11 @@ type queueRecovery struct {
 }
 
 type queueHead struct {
-	Count int       `json:"pendingCount"`
-	Event string    `json:"headEventId"`
-	Stage string    `json:"headStage"`
-	Sent  time.Time `json:"sentAt,omitzero"`
+	Reason string    `json:"reason,omitempty"`
+	Count  int       `json:"pendingCount"`
+	Event  string    `json:"headEventId"`
+	Stage  string    `json:"headStage"`
+	Sent   time.Time `json:"sentAt,omitzero"`
 }
 
 // Return only queue metadata for this task. The shared dispatcher's
@@ -54,7 +55,7 @@ func (s queueSnapshot) validHost(id string) bool {
 		if h == nil {
 			continue
 		}
-		if h.Count < 1 || !validID(h.Event) {
+		if h.Count < 1 || !validID(h.Event) || h.Reason != "" {
 			return false
 		}
 		switch h.Stage {
@@ -103,7 +104,7 @@ func (d db) queueSnapshot(t task, hosted bool) queueSnapshot {
 			case p.Attempted:
 				stage = "attempted"
 			}
-			*target = &queueHead{Event: p.Event.ID, Stage: stage, Sent: p.Event.SentAt}
+			*target = &queueHead{Event: p.Event.ID, Stage: stage, Sent: p.Event.SentAt, Reason: p.DeliveryError}
 		}
 		(*target).Count++
 	}
@@ -164,6 +165,7 @@ func (n *node) inspectQueue(ctx context.Context, thread string, a args) (queueRe
 		t.Task.DispatchMode = d.Host.DispatchMode
 		if thread == d.Host.Dispatcher {
 			t.Task.Watches = d.taskWatches(thread, a.Task)
+			t.Task.ReportDeliveries = d.reportHistory(a.Task)
 		}
 		return queueResult{task: n.fileStatus(t.Task), Local: d.queueSnapshot(t.Task, true)}, nil
 	}

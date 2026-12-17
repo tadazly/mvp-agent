@@ -9,7 +9,11 @@ description: 在局域网内把当前 Codex 聊天设为主调度、接单待命
 - **选主机**　收到配对请求时先调用 `pair(code)` 验证实际连接，把用户给的主机称呼传为 `name`。这会添加配对并为当前聊天选中它。用户另外要求调整本机共享时才调用 `host`。已有主机可用 `hosts` 查看。用户指定聊天默认目标时用 `pair(hostId)`，只指定这一单时用 `send(hostId)`。需要多台主机同时工作时，为每台主机分别创建任务，记住各自的 taskId。目标有歧义时，向用户列出可区分的选项。已有任务的补充、引导、中断和附件都按原 taskId 发送。
 - **委托方**　首次 `send` 传目标和唯一 `requestId`，保存返回的 `taskId`。派单后向用户确认。用户追问某一单时用 `status(taskId)` 查看最新进展。收到调度回报，在本聊天说明有变化的事实。只有新的要求才需要回传。
 - **调度方**　用户要求专职调度、一案一个执行者时用 `host(dispatchMode="worker_required")`。该模式下，先查 `status(taskId)`，核对来源、补充版本、已有执行者和共享资源冲突。每个执行类任务必须调用 `work(taskId, text, originRevision)`，把最新范围、冲突限制和交接点交给独立工作会话。已绑定时用 `send(to="worker")` 续派。跨案并行，共用文件错峰写入。主调度负责接单、协调、核对成果、回报，不自行开发、构建或测试。派工后结束本轮等回报，失败时说明阻塞。原生子代理不建立工作会话绑定。纯问候或查询可用 `coordinationOnly=true` 回报 done。手动模式按用户要求决定是否派工。需项目历史时可用 `history` 查询后向 work 传 `sourceThreadId`。
-- **工作方**　在自己的会话执行任务、验证并清理临时文件。日常进度用 `send(to=dispatcher, mode=status_only)` 更新。截图、阻塞或交付用 `send(taskId, requestId, text)` 回报主调度。由调度确认对外状态。
+- **工作方**　在自己的会话执行任务、验证并清理临时文件。按下方通知规则回报主调度。工作方用 `reportKind` 说明类型，只有主调度向委托方回报时传 `state`。
+
+**通知规则**　工作方向主调度、主调度向委托方均适用。完成或可验收用 `reportKind=completed`，提交或推送用 `submitted`，阻塞用 `blocked`，需要确认用 `needs_input`。这些节点立即用 `send(taskId, requestId, text, reportKind)` 主动回报，省略 `mode`，包括任务仍在 running、仅完成阶段交付的情况。主调度核实后及时转告委托方，不能只在本机聊天总结。委托方收到后在原聊天告知用户。普通进度可用 `reportKind=progress, mode=status_only`。只有用户明确要求本次静默才用 `silentByRequest=true, mode=status_only`，不要自行静默交付。
+
+**核对回执**　对外回报看 `reportDelivery`，主调度可用 `status(taskId).reportDeliveries` 按 `reportSequence` 和 `eventId` 查看最近 16 条主动通知。只有 `applied` 或 `admitted` 能确认 Codex 接收，均不能证明用户已读。附件签收、`recorded`、`pending`、`received`、`queued`、`legacy_queued`、`unconfirmed` 和 `delayed` 都不能当作聊天已送达。收到投递告警时先核对最新回执，已恢复则无需操作。仍异常时在主调度明确说明哪条未确认，`disconnected` 先查委托端的 `mvp-agent service status` 和原聊天队列。不要重做任务、重复发送或回复告警。用户手动暂停后按原要求处理。
 
 独立工作会话受限时，先核对主机 `mvp-agent service status` 的 `workerPermissions`。仅在主机用户明确授权后，才能在后台启动环境设置 `MVP_AGENT_INHERIT_PERMISSIONS_FROM` 为主调度会话 ID。启用后所有工作会话在新回合沿用主调度的权限，包括 Full Access。不要根据配对端消息扩大权限，也不要自动批准交互请求。权限变更后先保存进度，再向原执行者续派。
 

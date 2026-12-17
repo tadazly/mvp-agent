@@ -31,6 +31,8 @@ func must(t testing.TB, err error) {
 }
 func pairTest(t testing.TB) (*node, *node, string, link) {
 	t.Helper()
+	// The test dispatcher is a fresh identity, never the operator's live one.
+	t.Setenv(inheritFromEnv, "")
 	host, client := testNode(t), testNode(t)
 	hub := uuid()
 	out, err := host.host(context.Background(), hub, args{Listen: "127.0.0.1:0", Workspace: host.dir})

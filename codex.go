@@ -20,6 +20,8 @@ import (
 
 type fields = map[string]any
 
+var errAppServerDisconnected = errors.New("Codex App Server 已断开")
+
 func codexBinary() (string, error) {
 	if path := os.Getenv("MVP_AGENT_CODEX"); path != "" {
 		return exec.LookPath(path)
@@ -141,14 +143,41 @@ func (w *wire) rpc(ctx context.Context, method string, params any, out any) erro
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-w.done:
-		return errors.New("Codex App Server 已断开")
+		return errAppServerDisconnected
 	}
 }
 
 type codexClient struct {
-	mu      sync.Mutex
-	current *wire
-	proxy   bool // Connect to the existing local Codex daemon that owns a turn.
+	mu         sync.Mutex
+	current    *wire
+	startError string
+	proxy      bool // Connect to the existing local Codex daemon that owns a turn.
+}
+
+// Use the service's CLI environment without starting another server or reading chats.
+func (c *codexClient) diagnostics() fields {
+	path, err := codexBinary()
+	result := fields{"codexPath": path, "state": "not_started"}
+	if err != nil {
+		result["state"] = "cli_missing"
+		return result
+	}
+	if !c.mu.TryLock() {
+		result["state"] = "busy"
+		return result
+	}
+	defer c.mu.Unlock()
+	if c.startError != "" {
+		result["state"] = c.startError
+	} else if c.current != nil {
+		select {
+		case <-c.current.done:
+			result["state"] = "disconnected"
+		default:
+			result["state"] = "connected"
+		}
+	}
+	return result
 }
 
 func (c *codexClient) connect(ctx context.Context) (*wire, error) {
@@ -169,15 +198,18 @@ func (c *codexClient) connect(ctx context.Context) (*wire, error) {
 		w, err = startStdio()
 	}
 	if err != nil {
+		c.startError = "start_failed"
 		return nil, err
 	}
 	if err = w.rpc(ctx, "initialize", fields{"clientInfo": fields{"name": "mvp_agent", "version": version}, "capabilities": fields{"experimentalApi": true}}, nil); err == nil {
 		err = w.write(fields{"method": "initialized", "params": fields{}})
 	}
 	if err != nil {
+		c.startError = "initialize_failed"
 		w.close()
 		return nil, err
 	}
+	c.startError = ""
 	c.current = w
 	return w, nil
 }
@@ -400,17 +432,22 @@ func (e envelope) message() string {
 			header = "新的独立委托。" + header
 		}
 	case e.requireWorker && e.To == "worker":
-		header = "本任务的工作指示。你是本单执行者。先查 status(taskId) 核对原始目标、全部补充与交接范围，避免重复已完成步骤。负责执行、验证、保留交付证据及清理自己创建的临时文件。进度用 status_only，阻塞和交付用 send(taskId, requestId, text) 回报主调度。"
+		header = "本任务的工作指示。你是本单执行者。先查 status(taskId) 核对原始目标、全部补充与交接范围，避免重复已完成步骤。负责执行、验证、保留交付证据及清理自己创建的临时文件。仅普通进度用 status_only，完成、提交、阻塞和需确认时立即省略 mode 回报主调度。工作方用 reportKind 表明类型，不传 state。"
 	case e.NewTask && e.From == "origin" && e.To == "dispatcher":
 		header = "新的独立委托，请按本条 taskId 接单。"
 	case e.To == "worker":
 		header = "本任务的工作指示。"
 	case e.From == "subagent":
 		header = "本任务的独立会话状态通知。"
+	case e.From == "delivery":
+		header = "回报投递告警。"
 	case e.From == "service":
 		header = "工作回合状态通知。"
 	default:
 		header = "委托方发来的任务要求。"
+	}
+	if e.From == "origin" && e.To == "dispatcher" {
+		header += "除用户明确要求静默，完成、提交、阻塞、需确认时必须立即省略 mode 通知委托方，普通进度可用 status_only。"
 	}
 	return "[mvp-agent] " + header + "\n" + string(body)
 }

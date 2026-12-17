@@ -34,11 +34,36 @@ codex plugin add mvp-agent@s-plugins
 
 发送方可以选择只记录进度、排队、引导当前回合或中断。实时操作核对任务和回合并返回实际结果。停止一轮回报后，该任务在这个聊天里的通知会暂停，其他任务继续。委托方修改要求后，调度需要按最新版本确认交付。
 
-`send` 统一默认优先 `steer` 已绑定目标聊天的当前回合。聊天空闲、活动回合不可访问或 Codex 明确拒绝引导时，同一条消息自动进入目标聊天的队列。显式 `queue` 让消息另开一轮，`status_only` 只记录进度。发起新委托时省略 `taskId`，后续消息使用返回的 `taskId`。主调度的普通消息默认回报委托方，委托方和工作方的普通消息默认发往主调度，给工作会话发指示时加 `to=worker`。
+`send` 统一默认优先 `steer` 已绑定目标聊天的当前回合。聊天空闲、活动回合不可访问或 Codex 明确拒绝引导时，同一条消息自动转为排队投递。显式 `queue` 让消息另开一轮。发起新委托时省略 `taskId`，后续消息使用返回的 `taskId`。主调度的普通消息默认回报委托方，委托方和工作方的普通消息默认发往主调度，给工作会话发指示时加 `to=worker`。
 
 跨电脑的指示先持久保存到发件队列，返回 `deliveryStatus=submitted`。接收端保存后尝试实时投递，离线期间的消息会在重连后继续处理。附件在目标电脑完成校验后才交给聊天。旧主机沿用其已有投递能力，升级前已接收请求的重试会复用原回执。
 
-发单、追加、加急或返工通常省略 mode。只有用户明确要求排队或另开一轮才用 queue。`applied` 表示当前回合已接收，`pending` 表示等待投递，旧回执 `queued` 仅说明选择了排队路径。原生回执不明确时（`unconfirmed`）插件核对原回合，重试沿用同一 `requestId` 和参数。
+发单、追加、加急或返工通常省略 mode。只有用户明确要求排队或另开一轮才用 queue。原生回执不明确时（`unconfirmed`）插件核对原回合，重试沿用同一 `requestId` 和参数。
+
+### 重要回报和断连排查
+
+工作方回报主调度、主调度回报委托方时，普通进度可用 `mode=status_only, reportKind=progress`。完成或可验收、提交或推送、阻塞、需要确认时立即省略 mode 主动通知，`reportKind` 分别为 `completed`、`submitted`、`blocked`、`needs_input`。即使任务仍在 running，也要按实际内容标注。工作方只传类型，主调度可另传任务状态。
+
+重要类型以及 `state=done/failed/needs_input/paused` 误用静默会自动转为 steer。未标类型时会识别常见交付措辞，无法覆盖全部自然语言。仅用户明确要求本次静默才同时传 `mode=status_only, silentByRequest=true`。旧请求重试沿用原结果，手动停止的聊天继续尊重原有暂停设置。
+
+主调度发送后查 `reportDelivery`，或用 `status(taskId)` 的 `reportDeliveries` 查看最近 16 条主动回报。按 `reportSequence` 和 `eventId` 区分各条回报。静默进度和附件签收不会替代聊天接收回执。
+
+| stage | 能确认的事实 |
+| --- | --- |
+| pending | 发件端已保存 |
+| received | 委托端插件已保存，等待引导结果 |
+| queued | 已选择排队路径，尚无原生接收证据 |
+| legacy_queued | 旧版委托端仅确认接收，无法核实后续投递 |
+| unconfirmed | 正在核实原回合，不能重复投递 |
+| delayed | 委托端尝试排队时遇到错误，保留原消息重试 |
+| admitted / applied | Codex 已收下排队消息或当前回合已接受引导，用户是否已读仍未知 |
+
+两端都升级并重启后台后，新回报支持跨机接收确认。等待确认超过 60 秒会在主调度产生投递告警，已暂停的回报除外。告警不改变任务结论。先核对最新回执，避免重复派单。旧版回执无法追溯补齐。
+
+1. `not_loaded` 或 `idle` 表示这个连接没有可引导的活动回合，可等待排队回执。`disconnected` 表示委托端插件与本机 Codex App Server 断开。优先排查委托电脑。
+2. 在委托端运行 `mvp-agent service status`，检查 `reportReceipts`、`recentErrors` 和 `codexRuntime`。这是后台所用 CLI 的路径和连接快照。`not_started` 表示尚未建立连接，`busy` 可稍后再查。`cli_missing`、`start_failed`、`initialize_failed` 分别表示找不到程序、启动失败、初始化失败。
+3. 在相同用户环境中用该路径运行 `codex --version` 和 `codex app-server --help`，核对能启动并支持 `--stdio`。若选错程序，在后台启动环境用 `MVP_AGENT_CODEX` 指定可用的 Codex CLI 绝对路径。确认工作已交接后运行 `mvp-agent service stop`，再在原聊天调用 `hosts` 启动后台。若更新过桌面程序或修改了启动环境，先完整退出再打开 Codex。
+4. 原聊天用 `status(taskId, inspectQueue=true)` 检查 `localQueue.origin`。连接恢复后由插件重试，核对主调度端是否达到 `admitted` 或 `applied`。无需删除任务数据或重新配对。
 
 ### 专职调度
 
@@ -69,7 +94,7 @@ CLI 调度端可先运行 `codex app-server daemon start`，再用 `codex resume
 - 仅当本机用户授权权限继承时，才在默认配置的转接程序旁放置同版本 `mvp-agent.exe` 和本地 `mvp-desktop.json`。其中 `agentHome` 指向已有 MVP 数据目录，`dispatcherThreadId` 指定唯一授权聊天。后台会在桌面启动时检查运行状态并按需启动。可选的 `restoreDispatcher: true` 仅在绑定匹配、聊天未载入且原生队列为空时尝试恢复订阅，不提交新输入。更换主调度后必须重新授权。
 - 已运行的后台不会自动获得新进程的环境变量。切换后用 `mvp-agent service status` 核对 `dispatcherRuntime` 和 `workerPermissions`。回退时恢复原 `CODEX_CLI_PATH`、停止转接使用的后台并重启桌面。请保留原始配对数据。
 
-协议复验使用临时用户目录、本机回环配对、真实的 Codex App Server 和模拟模型。参数依次为当前源码构建的 MVP Agent 和需测试的 Codex 可执行文件。测试检查同回合投递、正文去重、独立派工、权限、重复派工、执行方引导与空闲状态。测试不启动桌面 GUI。
+协议复验使用临时用户目录、本机回环配对、真实的 Codex App Server 和模拟模型。参数依次为当前源码构建的 MVP Agent 和需测试的 Codex 可执行文件。测试检查同回合投递、正文去重、独立派工、权限、重复派工、执行方引导与空闲状态，并模拟委托端 CLI 启动失败，恢复后核对完成回报仅入队一次。末尾追加 `--wait-alert` 会额外等待约一分钟，检查主调度是否收到告警。测试不启动桌面 GUI。
 
 ```powershell
 go build -trimpath -o .\dist\mvp-agent.exe .

@@ -31,7 +31,7 @@ func tool(name, desc string, props map[string]string, required ...string) toolDe
 			continue
 		}
 		typ := "string"
-		if k == "stop" || k == "resume" || k == "listPeers" || k == "inspectQueue" || k == "coordinationOnly" {
+		if k == "stop" || k == "resume" || k == "listPeers" || k == "inspectQueue" || k == "coordinationOnly" || k == "silentByRequest" {
 			typ = "boolean"
 		}
 		if k == "originRevision" || k == "waitSeconds" || k == "afterSequence" || k == "attachmentOffset" || k == "reviewedRevision" {
@@ -55,12 +55,14 @@ var operations = []toolDef{
 	}),
 	tool("hosts", "列出本设备已配对的主机及当前聊天的默认主机。", nil),
 	tool("pair", "用配对码添加主机，或选用已配对主机作为当前聊天的默认目标。", map[string]string{"code": "新配对时传完整配对码。", "hostId": "选择已有主机时传 hosts 中的 ID，与 code 二选一。", "name": "可选，用用户提供的名称给这台主机添加本地备注。"}),
-	tool("send", "发单、补充、加急、返工和交付均省略 mode，默认优先 steer，无法引导时自动排队。只有用户明确要求排队或另开一轮才传 queue。普通进度用 status_only。", map[string]string{
+	tool("send", "发单、补充、返工均省略 mode。完成、提交、可验收、阻塞和需要确认时必须主动回报，即使仍在 running。仅普通进度可静默。仅 applied、admitted 能确认 Codex 已接收。", map[string]string{
+		"reportKind":       "工作方和主调度按实际内容标注回报类型。progress 普通进度，completed 完成或阶段交付，submitted 提交或推送，blocked 阻塞，needs_input 需要用户确认。重要回报省略 mode。",
+		"silentByRequest":  "仅用户明确要求本次不通知时，配合 mode=status_only 传 true。不可自行决定静默交付。",
 		"coordinationOnly": "仅纯问候、查询等无需执行的事项直接答复 done 时为 true。开发、操作和验证必须先派工。",
 		"taskId":           "新任务省略。已有任务用 taskId，也可直接用本聊天回报中的 #编号。", "text": "任务或回报正文。简短结果直接写在这里；有详细记录时配合 summary。interrupt 时可省略。", "requestId": "本次操作的稳定标识，重试原样复用。",
 		"summary":        "可选。回报正文较长时，写一句可独立处理的结论，保留待办或阻塞（单行、最多 280 个字符）。接收 Agent 直接读这句，全文按需查看。",
 		"hostId":         "可选，仅新任务可指定目标，取 hosts 中的 ID。省略时用当前聊天的默认主机。",
-		"mode":           "通常省略，默认 steer。仅用户明确要求排队或另开一轮才传 queue。status_only 只更新状态，interrupt 停止指定回合。",
+		"mode":           "通常省略，默认 steer，无法引导时转排队。仅用户要求另开一轮才传 queue。status_only 用于普通进度，重要回报自动转 steer。interrupt 停止指定回合。",
 		"to":             "origin、dispatcher 或 worker。普通消息中主调度默认回报 origin，委托方和工作方默认发往 dispatcher。给已有工作会话发指示时指定 worker。",
 		"expectedTurnId": "可选，将 steer 或 interrupt 限定到指定回合。省略时由接收端锁定目标聊天的当前回合。",
 		"state":          "调度回报给 origin 时可设 accepted、running、needs_input、paused、done、failed。",
@@ -68,7 +70,7 @@ var operations = []toolDef{
 		"files":          "要发送的本地普通文件，使用当前聊天工作目录中的绝对或相对路径。后台传输收件。",
 		"attachmentIds":  "转交本任务已校验的附件时传这些 ID，可从 status.attachments 或入站消息取得。",
 	}, "requestId"),
-	tool("status", "按 reportRef 读取某条回报的原文和附件，或按 taskId 查询最新进展。委托方明确要在本轮等回报时可限时等待。", map[string]string{
+	tool("status", "按 reportRef 读取原文和附件，或按 taskId 查询最新进展和主调度最近的 reportDeliveries。按序号核对，queued 不代表 Codex 已收到。委托方可限时等待。", map[string]string{
 		"reportRef":        "仅在需要原文、附件路径或独立核验时，单独传聊天消息里的 #编号读取该条回报。摘要足够时直接处理。",
 		"attachmentOffset": "与 taskId 单独使用，从 0 起按登记顺序每页最多 16 个。大任务默认展示最近附件和当前回报的引用。完整列表按 nextAttachmentOffset 继续读取。",
 		"inspectQueue":     "与 taskId 单独使用，查本机与主机队列、最近投递阶段与原因、workerBound 和拒收记录。state 是上次报告，不能证明有回合在运行。",

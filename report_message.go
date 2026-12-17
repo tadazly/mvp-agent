@@ -45,6 +45,9 @@ var reportStates = map[string]string{
 
 func (e envelope) reportMessage() string {
 	sender := "工作方回报"
+	if label := reportKinds[e.ReportKind]; e.From == "worker" && label != "" {
+		sender += " · " + label
+	}
 	if e.From == "dispatcher" {
 		sender = "主调度"
 		if e.senderName != "" {

@@ -14,6 +14,8 @@ import (
 )
 
 type args struct {
+	ReportKind       string    `json:"reportKind,omitempty"`
+	SilentByRequest  bool      `json:"silentByRequest,omitempty"`
 	DispatchMode     string    `json:"dispatchMode,omitempty"`
 	CoordinationOnly bool      `json:"coordinationOnly,omitempty"`
 	ReviewedRevision int       `json:"reviewedRevision,omitempty"`
@@ -157,6 +159,16 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 		a.Task = e.Task
 	}
 	d, _ := n.view()
+	if a.ReportKind != "" || a.SilentByRequest {
+		job, ok := d.Tasks[a.Task]
+		if op != "send" || !ok || a.Mode == "interrupt" ||
+			!(thread == d.Host.Dispatcher && (a.To == "" || a.To == "origin") ||
+				thread == job.Task.Worker && (a.To == "" || a.To == "dispatcher")) ||
+			a.ReportKind != "" && reportKinds[a.ReportKind] == "" ||
+			a.SilentByRequest && a.Mode != "status_only" {
+			return nil, errors.New("reportKind 仅用于回报，silentByRequest 仅在用户明确要求静默时配合 status_only 使用")
+		}
+	}
 	switch op {
 	case "host":
 		return n.host(ctx, thread, a)
@@ -236,6 +248,7 @@ func (n *node) invoke(ctx context.Context, op, thread string, a args) (any, erro
 			}
 			if thread == d.Host.Dispatcher {
 				t.Watches = d.taskWatches(thread, a.Task)
+				t.ReportDeliveries = d.reportHistory(a.Task)
 			}
 			return n.filePage(t, a.AttachmentOffset), nil
 		}
@@ -347,6 +360,11 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 				if from == "dispatcher" && to != "worker" && to != "origin" {
 					return errAccess
 				}
+				// Keep the original request fingerprint. Never reinterpret an
+				// already recorded silent request on an upgrade or retry.
+				if (envelope{From: from, To: to}).isReport() && a.promoteReport() {
+					a.Mode = "steer"
+				}
 				if a.Summary != "" && !(envelope{From: from, To: to}).isReport() {
 					return errAccess
 				}
@@ -377,7 +395,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 					parent.Task.Updated = now
 				}
 				if from == "worker" {
-					parent.Task.WorkerReport = &report{Text: a.Text, Summary: a.Summary, Updated: now, AttachmentIDs: fileIDs(files)}
+					parent.Task.WorkerReport = &report{Kind: a.ReportKind, Text: a.Text, Summary: a.Summary, Updated: now, AttachmentIDs: fileIDs(files)}
 					parent.Task.Updated = now
 				}
 				if to == "origin" {
@@ -416,9 +434,13 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 				if parent.Task.State == "done" || parent.Task.State == "failed" {
 					d.retireWatches()
 				}
+				rec := receipt{Task: a.Task, Fingerprint: fp, Files: fileIDs(files)}
 				if from != "worker" || a.Mode != "status_only" {
 					p := d.emitMode(parent, from, to, a.Text, parent.Task.State, a.Mode)
 					p.Event.Summary = a.Summary
+					if from == "worker" {
+						p.Event.ReportKind = a.ReportKind
+					}
 					p.ResumeWorker, p.Event.Files = resumeWorker, files
 					p.OriginRevision = revision
 					if from == "origin" {
@@ -432,9 +454,12 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 						}
 						d.rememberControl(key, fp, controlResult{Task: a.Task, Status: "pending", Detail: "已保存，等待目标聊天投递回执"})
 					}
+					if to == "origin" && (a.Mode == "steer" || a.Mode == "queue") {
+						rec.Report = d.trackReport(key, p.Event)
+					}
 				}
 				result = a.Task
-				d.Receipts[key] = receipt{Task: result, Fingerprint: fp, Files: fileIDs(files)}
+				d.Receipts[key] = rec
 				return nil
 			}
 		}
@@ -496,11 +521,12 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 	}
 	response := controlResult{Task: result, Mode: mode, Status: status}
 	d, _ := n.view()
-	rec := d.Receipts[digest(thread+"\x00"+a.Task+"\x00"+a.Key)]
+	key := digest(thread + "\x00" + a.Task + "\x00" + a.Key)
+	rec := d.Receipts[key]
 	response.AttachmentIDs = rec.Files
-	if a.Mode == "steer" {
+	if _, promoted := d.Controls[key]; a.Mode == "steer" || a.Mode == "status_only" && promoted {
 		response.Mode, response.Status = "steer", "submitted"
-		if decision, ok := d.Controls[digest(thread+"\x00"+a.Task+"\x00"+a.Key)]; ok {
+		if decision, ok := d.Controls[key]; ok {
 			response.Status, response.Turn, response.Detail = decision.Status, decision.Turn, decision.Detail
 		}
 	}
@@ -520,7 +546,7 @@ func (n *node) sendPrepared(thread string, a args, target string, files []fileRe
 	} else if a.Mode == "queue" {
 		response.Status = "pending"
 	}
-	return response, nil
+	return d.withReport(key, response), nil
 }
 
 // Only the issuer of the paired credential can address its own recorded origin.
@@ -603,7 +629,11 @@ func (n *node) accept(peer string, m submission) error {
 // The peer never supplies a local destination thread. Resolve it from the
 // binding committed before the originating computer first sent the task.
 func (n *node) receive(l link, e envelope) error {
-	if e.NewTask || e.Subagent != nil || !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !validSummary(e.Summary) || !slices.Contains(states, e.State) ||
+	return n.receiveReport(l, e, false)
+}
+
+func (n *node) receiveReport(l link, e envelope, tracked bool) error {
+	if e.NewTask || e.ReportKind != "" || e.Subagent != nil || !validID(e.ID) || !validID(e.Task) || e.To != "origin" || e.From != "dispatcher" || !validText(e.Text) || !validSummary(e.Summary) || !slices.Contains(states, e.State) ||
 		(e.Mode != "" && e.Mode != "queue" && e.Mode != "status_only" && e.Mode != "steer") || (e.ExpectedTurn != "" && (e.Mode != "steer" || !validID(e.ExpectedTurn))) {
 		return errors.New("无效的回报")
 	}
@@ -640,6 +670,16 @@ func (n *node) receive(l link, e envelope) error {
 		d.Local[t.ID] = t
 		d.Received[key] = true
 		if e.Mode != "status_only" {
+			if tracked {
+				p.RemoteReport = e.ID
+				ack := originAck{ID: e.ID, Tracked: true, Status: "queued"}
+				if e.Mode == "steer" {
+					ack.Status = "received"
+				} else if t.NotificationsPaused {
+					ack.Detail = "此任务已暂停通知，恢复后处理"
+				}
+				d.putOriginAck(l.Pin, ack)
+			}
 			if e.Mode == "steer" {
 				p.Steer = &steerAttempt{RemoteID: e.ID}
 			}

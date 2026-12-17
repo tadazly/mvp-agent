@@ -131,13 +131,15 @@ type task struct {
 	ReportFiles         []string         `json:"reportAttachmentIds,omitempty"`
 	Attachments         []attachment     `json:"attachments,omitempty"`
 
-	Watches              []subagentWatch `json:"subagentWatches,omitempty"` // Dispatcher status response only.
-	AttachmentCount      int             `json:"attachmentCount,omitempty"`
-	AttachmentBytes      int64           `json:"attachmentBytes,omitempty"`
-	NextAttachmentOffset *int            `json:"nextAttachmentOffset,omitempty"`
+	Watches              []subagentWatch  `json:"subagentWatches,omitempty"`  // Dispatcher status response only.
+	ReportDeliveries     []reportDelivery `json:"reportDeliveries,omitempty"` // Dispatcher status response only.
+	AttachmentCount      int              `json:"attachmentCount,omitempty"`
+	AttachmentBytes      int64            `json:"attachmentBytes,omitempty"`
+	NextAttachmentOffset *int             `json:"nextAttachmentOffset,omitempty"`
 }
 
 type report struct {
+	Kind          string    `json:"reportKind,omitempty"`
 	Text          string    `json:"text"`
 	Summary       string    `json:"summary,omitempty"`
 	Updated       time.Time `json:"updatedAt"`
@@ -159,12 +161,14 @@ func (t *task) addOriginUpdate(text, status string) int {
 // The peer credential hash is durable host metadata, never part of a task response.
 type assignment struct {
 	Task         task
+	ReportKeys   []string          `json:",omitempty"`
 	Deliveries   []deliveryReceipt `json:",omitempty"`
 	Peer         string
 	WorkerPaused bool `json:",omitempty"`
 }
 
 type envelope struct {
+	ReportKind         string        `json:"reportKind,omitempty"` // Local worker report only.
 	ID                 string        `json:"eventId"`
 	Task               string        `json:"taskId"`
 	From               string        `json:"from"`
@@ -188,6 +192,8 @@ type envelope struct {
 
 type delivery struct {
 	Event          envelope
+	RemoteReport   string `json:",omitempty"` // Original wire ID, survives steer fallback and restart.
+	DeliveryError  string `json:",omitempty"`
 	Attempted      bool
 	Admitted       bool
 	ObservedTurn   string        `json:",omitempty"` // Matched to a user input, not proof of execution.
@@ -215,7 +221,8 @@ type submission struct {
 
 type receipt struct {
 	Task, Fingerprint string
-	Files             []string `json:",omitempty"`
+	Files             []string        `json:",omitempty"`
+	Report            *reportDelivery `json:",omitempty"`
 }
 type controlReceipt struct {
 	Fingerprint string
@@ -247,6 +254,7 @@ type db struct {
 	FileSteers    map[string]controlReceipt `json:",omitempty"`
 	Received      map[string]bool
 	OriginAcks    map[string]originAck `json:",omitempty"` // Unsent decisions keyed by host and remote event.
+	OpenReports   map[string]string    `json:",omitempty"` // Wire event -> sender receipt key until admission.
 	Outbox        []submission
 	Rejected      map[string]submission `json:",omitempty"`
 	Pending       []delivery
