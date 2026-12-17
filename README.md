@@ -58,6 +58,24 @@ CLI 调度端可先运行 `codex app-server daemon start`，再用 `codex resume
 
 **主调度为 Full Access 时，所有独立工作会话都能以该系统用户的权限访问本机文件和网络。** 只对可信的配对设备启用。授权工作目录用于选择项目，无法限制 Full Access 下的文件访问。插件不会代替用户批准交互请求。
 
+### 桌面端转接实验
+
+桌面聊天使用私有 stdio 时，独立工作会话可以正常创建。插件后台能读取历史和提交队列，但只有持有当前回合的 App Server 能直接执行 `turn/steer`。另起一个空的 daemon 无法接管已打开的聊天。
+
+仓库提供可选的本地转接程序。已在 Windows 官方桌面程序的独立窗口上使用真实模型测试同回合引导、独立派工和权限继承。验证通过 App Server 和会话记录完成，未测试界面点击或以后版本的兼容性。正式插件默认不启用。正在运行的私有 stdio 会话需要退出后重新启动。
+
+- 将同一份构建文件复制为 `mvp-codex-desktop.exe`，通过桌面启动环境的 `CODEX_CLI_PATH` 选择它。转接程序保留桌面的 stdio 协议，原版 Codex 使用本机用户专用的 `CODEX_HOME/mvp-desktop/owner.sock`。Windows 打包应用可能重定向 AppData，路径长度要按重定向后的位置计算。优先使用用户目录下的短路径。
+- Windows 默认配置下，转接程序从启动它的官方 Store 应用目录定位配套 CLI。独立配置需在其启动进程中单独指定 `MVP_AGENT_DESKTOP_CLI` 指向原始 Codex。转接不开放 TCP 监听，不记录消息正文，不自动审批。同一用户下能访问控制套接字的进程可以控制会话。请勿覆盖原版程序或把转接程序放进项目目录。
+- 仅当本机用户授权权限继承时，才在默认配置的转接程序旁放置同版本 `mvp-agent.exe` 和本地 `mvp-desktop.json`。其中 `agentHome` 指向已有 MVP 数据目录，`dispatcherThreadId` 指定唯一授权聊天。后台会在桌面启动时检查运行状态并按需启动。可选的 `restoreDispatcher: true` 仅在绑定匹配、聊天未载入且原生队列为空时尝试恢复订阅，不提交新输入。更换主调度后必须重新授权。
+- 已运行的后台不会自动获得新进程的环境变量。切换后用 `mvp-agent service status` 核对 `dispatcherRuntime` 和 `workerPermissions`。回退时恢复原 `CODEX_CLI_PATH`、停止转接使用的后台并重启桌面。请保留原始配对数据。
+
+协议复验使用临时用户目录、本机回环配对、真实的 Codex App Server 和模拟模型。参数依次为当前源码构建的 MVP Agent 和需测试的 Codex 可执行文件。测试检查同回合投递、正文去重、独立派工、权限、重复派工、执行方引导与空闲状态。测试不启动桌面 GUI。
+
+```powershell
+go build -trimpath -o .\dist\mvp-agent.exe .
+python scripts/smoke_desktop.py .\dist\mvp-agent.exe (Get-Command codex.exe).Source
+```
+
 ### 核对实际送达
 
 `status(taskId, inspectQueue=true)` 的 hostQueue 在新版主机上包含 workerBound 和最近 16 条委托指示 recentDeliveries。按 originRevision 核对 requestedMode、stage 和 reason。pending 仍在主机等待，admitted 已进入 Codex 队列，applied 已引导，reviewed 表示已确认处理并跳过通知。旧主机没有这些字段时保持未知。

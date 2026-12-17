@@ -195,15 +195,7 @@ func connectOwnerSocket(ctx context.Context) (*wire, error) {
 		}
 		socket = filepath.Join(home, "app-server-control", "app-server-control.sock")
 	}
-	if !filepath.IsAbs(socket) || strings.HasPrefix(filepath.ToSlash(socket), "//") {
-		return nil, errors.New("Codex 控制套接字需要本机绝对路径")
-	}
-	// The Codex local socket carries WebSocket frames. Only dial that socket,
-	// including on Windows; never open a TCP connection or start another owner.
-	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}
-	conn, _, err := dialer.DialContext(ctx, "ws://localhost/", nil)
+	conn, err := dialCodexSocket(ctx, socket)
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +205,19 @@ func connectOwnerSocket(ctx context.Context) (*wire, error) {
 		w.readMessages(func() ([]byte, error) { _, b, err := conn.ReadMessage(); return b, err })
 	}()
 	return w, nil
+}
+
+func dialCodexSocket(ctx context.Context, socket string) (*websocket.Conn, error) {
+	if !filepath.IsAbs(socket) || strings.HasPrefix(filepath.ToSlash(socket), "//") {
+		return nil, errors.New("Codex 控制套接字需要本机绝对路径")
+	}
+	// The Codex local socket carries WebSocket frames. Only dial that socket,
+	// including on Windows; never open a TCP connection or start another owner.
+	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	conn, _, err := dialer.DialContext(ctx, "ws://localhost/", nil)
+	return conn, err
 }
 
 func startStdio() (*wire, error) {
@@ -370,7 +375,23 @@ func (e envelope) message() string {
 	if e.isReport() {
 		return e.reportMessage()
 	}
-	body, _ := json.Marshal(e)
+	// Display the latest requirement once. The stored envelope retains its
+	// full update and status. The pre-delivery status is stale on arrival.
+	type promptUpdate struct {
+		Revision int    `json:"revision"`
+		Text     string `json:"text,omitempty"`
+	}
+	var latest *promptUpdate
+	if u := e.LatestOriginUpdate; u != nil {
+		latest = &promptUpdate{Revision: u.Revision}
+		if u.Text != e.Text {
+			latest.Text = u.Text
+		}
+	}
+	body, _ := json.Marshal(struct {
+		envelope
+		Latest *promptUpdate `json:"latestOriginUpdate,omitempty"`
+	}{e, latest})
 	var header string
 	switch {
 	case e.requireWorker && e.From == "origin" && e.To == "dispatcher":

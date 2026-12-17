@@ -15,7 +15,9 @@
       "env_vars": [
         "CODEX_HOME",
         "MVP_AGENT_HOME",
-        "MVP_AGENT_CODEX"
+        "MVP_AGENT_CODEX",
+        "MVP_AGENT_CODEX_SOCKET",
+        "MVP_AGENT_INHERIT_PERMISSIONS_FROM"
       ],
       "startup_timeout_sec": 20,
       "tool_timeout_sec": 1800

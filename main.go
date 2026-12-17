@@ -112,6 +112,9 @@ func run(argv []string) error {
 	return json.NewEncoder(os.Stdout).Encode(result)
 }
 func main() {
+	if isDesktopBridge() {
+		os.Exit(runDesktopBridge(os.Args[1:]))
+	}
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

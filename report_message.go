@@ -63,7 +63,10 @@ func (e envelope) reportMessage() string {
 		msg += fmt.Sprintf("（附件 %d 件）", len(e.Files))
 	}
 	if u := e.LatestOriginUpdate; u != nil {
-		msg += fmt.Sprintf("\n委托方补充 #%d　%s", u.Revision, u.Text)
+		msg += fmt.Sprintf("\n委托方补充 #%d", u.Revision)
+		if u.Text != body {
+			msg += "　" + u.Text
+		}
 	}
 	taskPrefix, _, _ := strings.Cut(e.Task, "-")
 	return msg + "〔任务 " + taskPrefix + " · 详情 " + reportRef(e.ID) + "〕"

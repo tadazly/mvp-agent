@@ -87,6 +87,31 @@ func TestReportSummaryAndExactDetails(t *testing.T) {
 	}
 }
 
+func TestPromptDoesNotRepeatOriginUpdate(t *testing.T) {
+	for _, mode := range []string{"queue", "steer"} {
+		u := &originUpdate{Revision: 4, Text: "把两个入口都验证一遍", DeliveryStatus: "pending"}
+		e := envelope{ID: uuid(), Task: uuid(), From: "origin", To: "dispatcher", Text: u.Text, Mode: mode, LatestOriginUpdate: u, requireWorker: true}
+		msg := e.message()
+		if strings.Count(msg, u.Text) != 1 || !strings.Contains(msg, `"latestOriginUpdate":{"revision":4}`) || strings.Contains(msg, "deliveryStatus") {
+			t.Fatal(msg)
+		}
+		body, err := json.Marshal([]fields{{"type": "text", "text": msg}})
+		must(t, err)
+		if (turnItem{Type: "userMessage", Content: body}).eventID() != e.ID || u.Text != e.Text || u.DeliveryStatus != "pending" {
+			t.Fatal("lost delivery identity or changed stored history")
+		}
+		e.Text = "早先的指示"
+		if !strings.Contains(e.message(), e.Text) || !strings.Contains(e.message(), u.Text) {
+			t.Fatal(e.message())
+		}
+		e.From = "worker"
+		e.Summary = u.Text
+		if strings.Count(e.message(), u.Text) != 1 || !strings.Contains(e.message(), "补充 #4") {
+			t.Fatal(e.message())
+		}
+	}
+}
+
 func TestCompactWorkerReportPreservesTaskChanges(t *testing.T) {
 	e := envelope{ID: uuid(), Task: uuid(), From: "worker", To: "dispatcher", Text: "完整的工作记录",
 		Summary: "预览已交付", Files: []fileRef{{ID: uuid(), Name: "preview.txt"}},
