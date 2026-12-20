@@ -102,9 +102,7 @@ jobs:
           git config user.name tadazly
           git config user.email 8179669+tadazly@users.noreply.github.com
           [[ "$(git config user.email)" == 8179669+tadazly@users.noreply.github.com ]]
-          footer="$(git log -1 --format=format:%B "$SOURCE" | tail -n 3)"
-          [[ "$footer" == 任务：*$'\n'关联人：*$'\n'提交负责人：* ]]
-          git commit -m "chore(release): assemble v$VERSION distribution" -m "$footer"
+          git commit -m "chore(release): assemble v$VERSION distribution"
           git tag -a "v$VERSION" -m "MVP Agent v$VERSION"
           git push origin "refs/tags/v$VERSION"
           python scripts/plugin_kit.py release-notes > "$RUNNER_TEMP/notes.md"
