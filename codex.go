@@ -403,6 +403,9 @@ func (c *codexClient) newWorker(ctx context.Context, dir, source, taskID string,
 	return r.Thread.ID, nil
 }
 
+// Keep the header on one line: older clients read the JSON after the first newline.
+const commitInstruction = "提交规范：派工时传递已知的任务、关联人和授权信息。仅按明确授权提交或推送。每条 Commit 注释最后三行必须依次写「任务：策划案名称或具体需求简述」「关联人：相关负责人，已知职务写职务和姓名，未知只写姓名」「提交负责人：明确授权本次提交或推送的人」。缺少必要信息先确认，不猜测、不留占位符。提交后核对实际注释。"
+
 func (e envelope) message() string {
 	if e.isReport() {
 		return e.reportMessage()
@@ -448,6 +451,9 @@ func (e envelope) message() string {
 	}
 	if e.From == "origin" && e.To == "dispatcher" {
 		header += "除用户明确要求静默，完成、提交、阻塞、需确认时必须立即省略 mode 通知委托方，普通进度可用 status_only。"
+	}
+	if e.To == "worker" || e.From == "origin" && e.To == "dispatcher" {
+		header += commitInstruction
 	}
 	return "[mvp-agent] " + header + "\n" + string(body)
 }

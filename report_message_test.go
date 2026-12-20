@@ -87,6 +87,44 @@ func TestReportSummaryAndExactDetails(t *testing.T) {
 	}
 }
 
+func TestCommitInstructionOnTaskPrompts(t *testing.T) {
+	for _, route := range []struct {
+		from, to string
+		want     bool
+	}{
+		{"origin", "dispatcher", true},
+		{"origin", "worker", true},
+		{"dispatcher", "worker", true},
+		{"worker", "dispatcher", false},
+		{"dispatcher", "origin", false},
+		{"service", "dispatcher", false},
+		{"delivery", "dispatcher", false},
+		{"subagent", "dispatcher", false},
+	} {
+		for _, required := range []bool{false, true} {
+			e := envelope{ID: uuid(), Task: uuid(), From: route.from, To: route.to, Text: "检查变更", requireWorker: required}
+			header, body, _ := strings.Cut(e.message(), "\n")
+			if !route.want {
+				if strings.Contains(header, "提交负责人：") {
+					t.Fatal(header)
+				}
+				continue
+			}
+			for _, field := range []string{"任务：", "关联人：", "提交负责人："} {
+				if strings.Count(header, field) != 1 {
+					t.Fatal(header)
+				}
+				_, header, _ = strings.Cut(header, field)
+			}
+			var got envelope
+			must(t, json.Unmarshal([]byte(body), &got))
+			if got.ID != e.ID || got.Text != e.Text {
+				t.Fatal(body)
+			}
+		}
+	}
+}
+
 func TestPromptDoesNotRepeatOriginUpdate(t *testing.T) {
 	for _, mode := range []string{"queue", "steer"} {
 		u := &originUpdate{Revision: 4, Text: "把两个入口都验证一遍", DeliveryStatus: "pending"}

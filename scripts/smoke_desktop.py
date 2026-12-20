@@ -150,7 +150,8 @@ def main():
                 time.sleep(0.1)
             else:
                 raise RuntimeError("input missing or repeated in original turn")
-            print(f"PASS revision {rev}: applied to same turn exactly once")
+            assert json.dumps(items, ensure_ascii=False).count("提交负责人：") == rev + 1
+            print(f"PASS revision {rev}: applied to same turn exactly once with commit instructions")
         worker = host.tool(dispatcher, "work", taskId=task, originRevision=1)["workerThreadId"]
         http.seen.get(timeout=12)
         repeat = host.tool(dispatcher, "work", taskId=task, originRevision=1)
@@ -167,7 +168,15 @@ def main():
         print("PASS worker: independent, reused, danger-full-access / never")
         result = host.tool(dispatcher, "send", taskId=task, to="worker", requestId=str(uuid.uuid4()), text="worker-update")
         assert result["deliveryStatus"] == "applied", result
-        print("PASS worker steer")
+        for _ in range(50):
+            data = ui.call("thread/turns/list", {"threadId": worker, "limit": 1, "itemsView": "full", "sortDirection": "desc"})["data"][0]
+            inputs = [v for v in data["items"] if v["type"] == "userMessage"]
+            if json.dumps(inputs, ensure_ascii=False).count("提交负责人：") == 2:
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("missing or repeated commit instructions on worker dispatch or steer")
+        print("PASS worker dispatch and steer with commit instructions")
         ui.call("turn/interrupt", {"threadId": dispatcher, "turnId": turn})
         for _ in range(35):
             state = json.loads(service(hostenv, "status"))
