@@ -75,9 +75,9 @@ CLI 调度端可先运行 `codex app-server daemon start`，再用 `codex resume
 
 使用独立的本机 App Server 时，先把 `MVP_AGENT_CODEX_SOCKET` 设为当前用户私有目录中的专用套接字绝对路径。在两个终端分别使用 `codex app-server --listen unix://<绝对路径>` 和 `codex resume --remote unix://<同一绝对路径> <会话ID>`，并确保插件后台启动时继承该变量。切换前先完成工作交接并停止旧后台。
 
-### 委托任务的提交规范
+### MVP Agent 插件的提交规范
 
-仅在执行 MVP Agent 委托任务时，执行者才需要在该任务的每条 Commit 注释末尾依次填写以下三行。标题、正文和其他说明都放在这三行之前。
+每条 Commit 注释的最后三行依次填写任务、关联人和提交负责人。标题、正文和其他说明都放在这三行之前。
 
 ```text
 修复购买确认框重复打开的问题

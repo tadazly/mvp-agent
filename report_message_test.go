@@ -110,7 +110,7 @@ func TestCommitInstructionOnTaskPrompts(t *testing.T) {
 				}
 				continue
 			}
-			for _, field := range []string{"仅适用于本次委托任务", "任务：", "关联人：", "提交负责人："} {
+			for _, field := range []string{"任务：", "关联人：", "提交负责人："} {
 				if strings.Count(header, field) != 1 {
 					t.Fatal(header)
 				}

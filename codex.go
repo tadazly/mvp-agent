@@ -404,7 +404,7 @@ func (c *codexClient) newWorker(ctx context.Context, dir, source, taskID string,
 }
 
 // Keep the header on one line: older clients read the JSON after the first newline.
-const commitInstruction = "以下提交规范仅适用于本次委托任务。派工时传递已知的任务、关联人和授权信息。仅按明确授权提交或推送。每条 Commit 注释最后三行必须依次写「任务：策划案名称或具体需求简述」「关联人：相关负责人，已知职务写职务和姓名，未知只写姓名」「提交负责人：明确授权本次提交或推送的人」。缺少必要信息先确认，不猜测、不留占位符。提交后核对实际注释。"
+const commitInstruction = "提交规范：派工时传递已知的任务、关联人和授权信息。仅按明确授权提交或推送。每条 Commit 注释最后三行必须依次写「任务：策划案名称或具体需求简述」「关联人：相关负责人，已知职务写职务和姓名，未知只写姓名」「提交负责人：明确授权本次提交或推送的人」。缺少必要信息先确认，不猜测、不留占位符。提交后核对实际注释。"
 
 func (e envelope) message() string {
 	if e.isReport() {
