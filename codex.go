@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -69,23 +70,42 @@ type wire struct {
 	next    int64
 	calls   map[int64]chan rpcReply
 	done    chan struct{}
+	end     sync.Once
+	exited  chan struct{} // Only for a child process owned by this wire.
+}
+
+func (w *wire) disconnect() {
+	w.end.Do(func() { close(w.done) })
 }
 
 func (w *wire) write(v any) error {
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
+	select {
+	case <-w.done:
+		return errAppServerDisconnected
+	default:
+	}
 	if w.socket != nil {
 		w.socket.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		return w.socket.WriteJSON(v)
 	}
-	return json.NewEncoder(w.in).Encode(v)
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if _, err := w.in.Write(append(data, '\n')); err != nil {
+		w.disconnect()
+		return errAppServerDisconnected
+	}
+	return nil
 }
 func (w *wire) read(out io.Reader) {
 	r := bufio.NewReader(out)
 	w.readMessages(func() ([]byte, error) { return r.ReadBytes('\n') })
 }
 func (w *wire) readMessages(next func() ([]byte, error)) {
-	defer close(w.done)
+	defer w.disconnect()
 	for {
 		line, err := next()
 		if err != nil {
@@ -116,7 +136,11 @@ func (w *wire) readMessages(next func() ([]byte, error)) {
 		ch := w.calls[reply.ID]
 		w.mu.Unlock()
 		if ch != nil {
-			ch <- reply
+			select {
+			case ch <- reply:
+			case <-w.done:
+				return
+			}
 		}
 	}
 }
@@ -175,6 +199,9 @@ func (c *codexClient) diagnostics() fields {
 			result["state"] = "disconnected"
 		default:
 			result["state"] = "connected"
+			if cmd := c.current.cmd; cmd != nil {
+				result["pid"] = cmd.Process.Pid
+			}
 		}
 	}
 	return result
@@ -186,9 +213,16 @@ func (c *codexClient) connect(ctx context.Context) (*wire, error) {
 	if w := c.current; w != nil {
 		select {
 		case <-w.done:
+			// Reconnect on demand. Never replay an ambiguous RPC here:
+			// delivery retries reconcile the durable event ID first.
+			w.close()
+			c.current = nil
 		default:
 			return w, nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	var w *wire
 	var err error
@@ -259,21 +293,48 @@ func startStdio() (*wire, error) {
 	}
 	cmd := exec.Command(path, "app-server", "--stdio")
 	background(cmd)
-	in, err := cmd.StdinPipe()
+	// Own both pipes so Wait can run independently of stdout EOF. A
+	// descendant may keep either child handle open after Codex crashes.
+	stdin, in, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	out, err := cmd.StdoutPipe()
+	defer stdin.Close()
+	out, stdout, err := os.Pipe()
 	if err != nil {
 		in.Close()
 		return nil, err
 	}
+	defer stdout.Close()
+	cmd.Stdin, cmd.Stdout = stdin, stdout
 	if err = cmd.Start(); err != nil {
 		in.Close()
+		out.Close()
 		return nil, err
 	}
-	w := &wire{cmd: cmd, in: in, calls: map[int64]chan rpcReply{}, done: make(chan struct{})}
-	go func() { w.read(out); cmd.Wait() }()
+	w := &wire{
+		cmd: cmd, in: in, calls: map[int64]chan rpcReply{},
+		done: make(chan struct{}), exited: make(chan struct{}),
+	}
+	go w.read(out)
+	go func() {
+		err := cmd.Wait()
+		w.disconnect()
+		close(w.exited)
+		if err != nil {
+			log.Printf("Codex App Server 子进程退出 (pid=%d): %v", cmd.Process.Pid, err)
+		}
+	}()
+	go func() {
+		<-w.done
+		timer := time.AfterFunc(4*time.Second, func() { cmd.Process.Kill() })
+		defer timer.Stop()
+		// Close outside writeMu to unblock a full pipe even if a descendant
+		// still owns its read end. Never wait for EOF before reaping Codex.
+		in.Close()
+		out.Close()
+		<-w.exited
+	}()
 	return w, nil
 }
 func (w *wire) close() {
@@ -281,11 +342,11 @@ func (w *wire) close() {
 		w.socket.Close()
 		return
 	}
-	w.in.Close()
-	select {
-	case <-w.done:
-	case <-time.After(4 * time.Second):
-		w.cmd.Process.Kill()
+	w.disconnect()
+	if w.exited != nil {
+		<-w.exited
+	} else {
+		w.in.Close()
 	}
 }
 

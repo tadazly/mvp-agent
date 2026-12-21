@@ -65,6 +65,8 @@ codex plugin add mvp-agent@s-plugins
 3. 在相同用户环境中用该路径运行 `codex --version` 和 `codex app-server --help`，核对能启动并支持 `--stdio`。若选错程序，在后台启动环境用 `MVP_AGENT_CODEX` 指定可用的 Codex CLI 绝对路径。确认工作已交接后运行 `mvp-agent service stop`，再在原聊天调用 `hosts` 启动后台。若更新过桌面程序或修改了启动环境，先完整退出再打开 Codex。
 4. 原聊天用 `status(taskId, inspectQueue=true)` 检查 `localQueue.origin`。连接恢复后由插件重试，核对主调度端是否达到 `admitted` 或 `applied`。无需删除任务数据或重新配对。
 
+后台独立监测自己启动的 Codex App Server。子进程退出时，即使其他进程仍持有管道，后台也会断开旧连接。下次请求或队列重试时自动启动新进程。可在 `service status` 中通过 `codexRuntime.pid` 核对新进程，通过 `recentErrors` 查看异常退出记录。重连不会重放结果未知的 RPC。已中断的工作回合仍需主调度核对进度后续派。
+
 ### 专职调度
 
 在已共享的主会话调用 `host(dispatchMode="worker_required")`，单独切换不会签发配对码。该模式保存在主机，使用 `manual` 可恢复手动决定。每个执行类任务先查 `status(taskId)`，核对来源、已有执行者、最新补充和文件冲突，再调用 `work(taskId, text, originRevision)`。主调度完成分派即可结束本轮，等待工作会话回报。已有绑定用 `send(to="worker")` 续派。未绑定时插件拒绝回报 running 和执行结果 done。纯问候、查询等无需执行的答复用 `coordinationOnly=true` 回报 done。这个策略约束派工和回报，不会禁用聊天中的其他工具。
